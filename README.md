@@ -85,6 +85,26 @@ python -I tools/dom_audit.py
 - 仓库**不含任何原书扫描页、OCR 全文与字体二进制**。工作台依赖的字体（霞鹜新致宋、霞鹜文楷、思源宋体、FandolSong 等）请按各自许可自行下载放入 `notes/_fonts/`；对照预览还需 `notes/full_book_img/`、`notes/full_book_hi/` 里的页面缩略图。
 - OCR 的识别错误按口径原样保留，不做纠错；标定只决定版式，不改文本。
 
+## 变更记录与回退
+
+两层记录，各管一段：
+
+| 层 | 记什么 | 在哪 | 怎么看 / 怎么回 |
+|---|---|---|---|
+| Git 提交 | 代码、配置、文档的每次改动 | 仓库历史（推到 GitHub） | `git log --oneline`、`git show <hash>`；回退用 `git revert <hash>` 或 `git checkout <hash> -- tools config` |
+| 版本快照 | 渲染产物（工作台 HTML + 标定/守恒/DOM 三份 JSON） | 本地 `notes/_releases/NNNN_时间.zip`（不入库） | `python -I tools/checkpoint.py list / show / diff / restore` |
+
+每次改完工作台的标准动作：
+
+```bash
+python -I tools/restore_full_book.py --html-only   # 重渲染
+python -I tools/dom_audit.py                       # 守恒 + DOM 验收
+python -I tools/checkpoint.py save "这次改了什么"    # 存档可回看的版本
+git add -A && git commit -m "..." && git push      # 存档代码改动
+```
+
+快照的 `manifest.json` 里记了对应 commit、工作区是否脏、标定规则（字号/行距/版心/字形倍率等）、守恒统计、DOM 问题计数与各产物 sha256；`restore` 只恢复渲染产物并先备份当前产物，连代码一起回退用 manifest 里给出的 `git checkout <commit> -- tools config`。里程碑版本可以 `git tag vX.Y && git push --tags` 固化。
+
 ## 许可
 
 [MIT](LICENSE)
