@@ -149,7 +149,163 @@ def _two_means(vals: list[float]) -> tuple[float, float, set[int]]:
     return a, b, low
 
 
-def inverse_calibrate(pages: list[dict]) -> dict:
+TOC_LEADER_RE = re.compile(r"[.．…⋯]+")
+TOC_PAGE_END_RE = re.compile(r"[（(]\s*\d+\s*[）)]\s*$")
+
+
+def toc_visual_rows(lines: list[dict]) -> list[list[dict]]:
+    """目录碎片 → 视觉行：纵向重叠超过最小行高一半即同一排（容忍同行碎片 bbox 高矮不齐）。"""
+    rows: list[list[dict]] = []
+    for l in sorted(lines, key=lambda x: (x["bbox"][1] + x["bbox"][3]) / 2):
+        for r in rows:
+            y0 = min(x["bbox"][1] for x in r)
+            y1 = max(x["bbox"][3] for x in r)
+            lo, hi = max(y0, l["bbox"][1]), min(y1, l["bbox"][3])
+            mh = min(y1 - y0, l["bbox"][3] - l["bbox"][1])
+            if mh > 0 and hi - lo > 0.5 * mh:
+                r.append(l)
+                break
+        else:
+            rows.append([l])
+    for r in rows:
+        r.sort(key=lambda x: x["bbox"][0])
+    rows.sort(key=lambda r: min(x["bbox"][1] for x in r))
+    return rows
+
+
+def toc_split_row(text: str) -> tuple[str, str]:
+    """一级条目文字拆成（左段, 右段）：首个引导点串归左段，其后为作者/页码尾块；无尾块时右段为空。
+    OCR 漏识引导点但行末带页码括号时，回退到页码括号前切分。"""
+    for m in TOC_LEADER_RE.finditer(text):
+        if m.start() > 0 and m.end() < len(text) and text[m.end():].strip():
+            return text[:m.end()], text[m.end():]
+        break
+    m = TOC_PAGE_END_RE.search(text)
+    if m and m.start() > 0:
+        return text[:m.start()], text[m.start():]
+    return text, ""
+
+
+def _toc_is_label(t: str, x0: float, x1: float, frame_left: float, frame_w: float, cw: float) -> bool:
+    """浮动标签候选（如「小资料」）：短字、无数字/引导点、贴版心左缘、窄。"""
+    return (0 < len(t.strip()) <= 4 and not re.search(r"[\d.．…⋯]", t)
+            and -1.2 * cw <= x0 - frame_left <= 1.2 * cw
+            and x1 - frame_left <= 0.45 * frame_w)
+
+
+def parse_toc(p: dict, frame_left: float, frame_w: float, cw: float) -> dict:
+    """目录页结构解析（标定与渲染共用同一份确定性结果）。
+
+    数据层只来自行级 OCR：视觉行成排 → 摘出浮动标签（小资料）与其盒装正文行 →
+    其余行按相对版心左缘的缩进分一级条目 / 二级来源行；行内按引导点串拆左右两段。
+    扫描坐标在此只参与分类（缩进行/标签），不决定版式位置。
+    """
+    lines = [l for l in p["lines"] if l.get("channel") == "ch" and l.get("block_type") == "index"]
+
+    def mk_row(frags: list[dict]) -> dict:
+        y0 = min(l["bbox"][1] for l in frags)
+        y1 = max(l["bbox"][3] for l in frags)
+        return {
+            "frags": frags, "text": "".join(l["text"] for l in frags),
+            "x0": min(l["bbox"][0] for l in frags), "x1": max(l["bbox"][2] for l in frags),
+            "y0": y0, "y1": y1, "cy": (y0 + y1) / 2,
+        }
+
+    rows = [mk_row(r) for r in toc_visual_rows(lines)]
+    # 标签候选可能已与邻行碎片并成一个视觉行（bbox 偏高），先按碎片摘出，稍后按是否离线判定
+    labels, kept = [], []
+    for r in rows:
+        rest = []
+        for l in r["frags"]:
+            if _toc_is_label(l["text"], l["bbox"][0], l["bbox"][2], frame_left, frame_w, cw):
+                labels.append(mk_row([l]))
+            else:
+                rest.append(l)
+        if rest:
+            kept.append(mk_row(rest))
+    rows = kept
+
+    cys = sorted(r["cy"] for r in rows)
+    diffs = [b - a for a, b in zip(cys, cys[1:]) if b - a > 0.25 * cw]
+    pitch = st.median(diffs) if diffs else cw
+
+    # 标签判定：中心夹在相邻行中线之间（离线）；与某行同高（同一排碎片）则并回该行
+    real_labels = []
+    for lb in labels:
+        nearest = min(rows, key=lambda r: abs(r["cy"] - lb["cy"]), default=None)
+        d = abs(nearest["cy"] - lb["cy"]) if nearest is not None else None
+        if d is not None and 0.25 * pitch <= d < 0.65 * pitch:
+            real_labels.append(lb)
+        elif nearest is not None:
+            nearest.update(mk_row(sorted(nearest["frags"] + lb["frags"], key=lambda l: l["bbox"][0])))
+        else:
+            rows.append(lb)
+
+    # 盒装块：标签 + 中心在 ±0.8 行距内的正文行
+    boxes, flowing = [], []
+    for lb in real_labels:
+        members = sorted([r for r in rows if abs(r["cy"] - lb["cy"]) <= 0.8 * pitch],
+                         key=lambda r: r["cy"])
+        rows = [r for r in rows if r not in members]
+        for k, r in enumerate(members):
+            r["kind"] = "boxline"
+            r["left"], r["right"] = toc_split_row(r["text"])
+            r["wrap"] = k > 0 and (r["x0"] - members[0]["x0"]) > 0.5 * cw
+            flowing.append(r)
+        boxes.append({"type": "box", "label": lb, "rows": members,
+                      "y": min(m["y0"] for m in members + [lb]) if members else lb["y0"]})
+
+    for r in rows:
+        if r["x0"] - frame_left > 2.2 * cw:
+            r["kind"] = "source"
+            r["left"], r["right"] = "", r["text"]
+        else:
+            r["kind"] = "entry"
+            r["left"], r["right"] = toc_split_row(r["text"])
+    rows.sort(key=lambda r: r["cy"])
+    all_rows = sorted(rows + flowing, key=lambda r: r["cy"])
+    units = [{"type": "row", "row": r, "y": r["y0"]} for r in rows] + boxes
+    units.sort(key=lambda u: u["y"])
+    # 组间距：相邻内容行中心距 ≥ 1.5 倍常规行距 → 新组（额外空一行）
+    last_cy = None
+    for u in units:
+        head = u["rows"][0] if u["type"] == "box" else u["row"]
+        tail = u["rows"][-1] if u["type"] == "box" else u["row"]
+        u["gap_before"] = bool(last_cy is not None and head["cy"] - last_cy >= 1.5 * pitch)
+        last_cy = tail["cy"]
+    return {"units": units, "pitch": pitch, "rows": all_rows, "labels": real_labels}
+
+
+def _toc_heavy_score(gray, l: dict) -> float | None:
+    """目录题名粗重分数：墨迹二值化后 9×9 腐蚀存活墨量比（黑体粗字笔画宽，存活率高）。"""
+    import numpy as np
+    t = l["text"]
+    m = TOC_LEADER_RE.search(t) or TOC_PAGE_END_RE.search(t)
+    head = t[:m.start()] if m else t
+    if len(head) < 2:
+        return None
+    x0, y0, x1, y1 = l["bbox"]
+    cx1 = x0 + (x1 - x0) * len(head) / max(1, len(t))
+    crop = gray[max(0, int(y0)):int(y1) + 1, max(0, int(x0)):int(cx1) + 1]
+    if crop.size == 0:
+        return None
+    ink = crop < 150
+    n = int(ink.sum())
+    if n < 50:
+        return None
+    pad = 4
+    core = ink.copy()
+    for dy in range(-pad, pad + 1):
+        for dx in range(-pad, pad + 1):
+            core &= np.roll(np.roll(ink, dy, axis=0), dx, axis=1)
+    core[:pad, :] = False
+    core[-pad:, :] = False
+    core[:, :pad] = False
+    core[:, -pad:] = False
+    return float(core.sum()) / n
+
+
+def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     """全册一次标定，输出原书规则与可验收的统计证据。"""
     reconcile_block_lines(pages)
     W, H = pages[0]["width"], pages[0]["height"]
@@ -167,6 +323,7 @@ def inverse_calibrate(pages: list[dict]) -> dict:
                 pn_h_raw.append(l["bbox"][3] - l["bbox"][1])
     frame_w_scan = round(_q(long_widths, 0.75), 2)
     frame_w = round(frame_w_scan * SCALE, 2)
+    frame_left_scan = (W - frame_w_scan) / 2
     geo = {
         "pageno_band_ratio": 0.90,
         "pageno_h_med_scan": st.median(pn_h_raw) if pn_h_raw else 0.02 * H,
@@ -241,9 +398,9 @@ def inverse_calibrate(pages: list[dict]) -> dict:
     pt_h_ratios, pt_center_prev, pt_center_next, pt_width_em, pt_cw_ratios = [], [], [], [], []
     pn_y0, pn_y1 = [], []
     side_votes = collections.Counter()
-    toc_gaps, fn_gaps = [], []
+    toc_infos, fn_gaps = [], []
     indent_ratios, note_indents = [], []
-    idx_cws, tbl_cws, hdr_cws, back_cws, fn_cws = [], [], [], [], []
+    tbl_cws, hdr_cws, back_cws, fn_cws = [], [], [], []
 
     for p in pages:
         Wp, Hp = p["width"], p["height"]
@@ -259,6 +416,9 @@ def inverse_calibrate(pages: list[dict]) -> dict:
             continue
         if cls == "back-matter":
             back_cws += [_cw(l) for l in L if len(l["text"]) >= 3]
+            continue
+        if cls == "toc":
+            toc_infos.append((p, parse_toc(p, frame_left_scan, frame_w_scan, n_cw)))
             continue
         B = [l for l in L if l["block_type"] == "text"]
         DT = [l for l in L if l["block_type"] == "doc_title" and re.search(r"[\u4e00-\u9fff]", l["text"])]
@@ -297,15 +457,12 @@ def inverse_calibrate(pages: list[dict]) -> dict:
                 if len(t["text"]) <= 8 and bc > 0:
                     pt_width_em.append((t["bbox"][2] - t["bbox"][0]) / bc)
                     pt_cw_ratios.append(_cw(t) / bc)
-        if cls == "toc":
-            iys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in L if l["block_type"] == "index")
-            toc_gaps += [b - a for a, b in zip(iys, iys[1:]) if 60 < b - a < 240]
         for l in L:
             c = _cw(l)
             if c <= 0:
                 continue
-            if l["block_type"] == "index" and len(l["text"]) >= 10:
-                idx_cws.append(c)
+            if l["block_type"] == "index":
+                continue
             elif l["block_type"] == "page_footnote" and len(l["text"]) >= 8:
                 fn_cws.append(c)
             elif l["block_type"] == "table" and len(l["text"]) >= 3 and (l["bbox"][2] - l["bbox"][0]) < 0.8 * Wp:
@@ -345,6 +502,135 @@ def inverse_calibrate(pages: list[dict]) -> dict:
     pt_min_width_em = round(st.median(pt_width_em), 2) if pt_width_em else 6.0
     indent_em = round(st.median(indent_ratios), 2) if indent_ratios else 2.0
     note_indent_em = round(st.median(note_indents), 1) if note_indents else 9.5
+
+    # ---------- 4b. 目录页（TOC）标定：视觉行行距 / 组间空行 / 两级字号 / 盒装缩进 / 大标题字距 ----------
+    toc_all_gaps, toc_l1_cws, toc_l2_cws, toc_heavy_scores = [], [], [], []
+    toc_box_ind, toc_box_wraps, toc_head_pitch = [], [], []
+    for p, ti in toc_infos:
+        rows = sorted(ti["rows"], key=lambda r: r["cy"])
+        cys = [r["cy"] for r in rows]
+        toc_all_gaps += [b - a for a, b in zip(cys, cys[1:]) if b - a > 0.25 * n_cw]
+        entries = [r for r in rows if r["kind"] == "entry"]
+        page_left = min((r["x0"] for r in entries), default=None)
+        for r in rows:
+            if r["kind"] == "entry" and len(r["frags"]) == 1 and re.fullmatch(r"[\u4e00-\u9fff]{4,}", r["text"]):
+                toc_l1_cws.append((r["x1"] - r["x0"]) / len(r["text"]))
+            elif r["kind"] in {"source", "boxline"} and len(r["text"]) >= 6:
+                toc_l2_cws.append((r["x1"] - r["x0"]) / len(r["text"]))
+        for u in ti["units"]:
+            if u["type"] == "box" and u["rows"] and page_left is not None:
+                toc_box_ind.append(u["rows"][0]["x0"] - page_left)
+                for r in u["rows"][1:]:
+                    toc_box_wraps.append(r["x0"] - u["rows"][0]["x0"])
+        # 目录大标题（如「目　录」）字距：同排骨架碎片中心距 = 2 个字格步进（中间夹一个全角空格）
+        hl = [l for l in p["lines"] if l.get("channel") == "ch"
+              and l.get("block_type") == "paragraph_title" and l["text"].strip()]
+        for hr in toc_visual_rows(hl):
+            if len(hr) >= 2 and sum(1 for l in hr if re.search(r"[\u4e00-\u9fff]", l["text"])) >= 2:
+                cs = sorted((l["bbox"][0] + l["bbox"][2]) / 2 for l in hr)
+                toc_head_pitch.append(st.median([b - a for a, b in zip(cs, cs[1:])]) / 2.0)
+
+    toc_pitch_small = toc_pitch_big = []
+    if toc_infos and toc_all_gaps:
+        p0 = st.median(toc_all_gaps)
+        toc_pitch_small = [g for g in toc_all_gaps if g < 1.5 * p0]
+        toc_pitch_big = [g for g in toc_all_gaps if g >= 1.5 * p0]
+        toc_pitch_scan = st.median(toc_pitch_small) if toc_pitch_small else p0
+        toc_gap_scan = max(0.0, st.median(toc_pitch_big) - toc_pitch_scan) if toc_pitch_big else 0.0
+        toc_pitch = round(toc_pitch_scan * SCALE, 2)
+        toc_group_gap = round(toc_gap_scan * SCALE, 2)
+    else:
+        toc_pitch, toc_group_gap = n_lh, 0.0
+    toc_l1_font = round(st.median(toc_l1_cws) * SCALE, 2) if toc_l1_cws else n_font
+    toc_l2_font = round(st.median(toc_l2_cws) * SCALE, 2) if toc_l2_cws else round(n_font * 0.96, 2)
+    toc_box_indent = round(st.median(toc_box_ind) * SCALE, 2) if toc_box_ind else round(5.7 * toc_l1_font, 2)
+    toc_box_wrap = round(st.median(toc_box_wraps) * SCALE, 2) if toc_box_wraps else round(0.9 * toc_l1_font, 2)
+    toc_head_pitch_px = round(st.median(toc_head_pitch) * SCALE, 2) if toc_head_pitch else round(1.7 * title_font, 2)
+    # 二级来源行引导点起点（相对本页文字左缘）：仅能从扫描墨迹量得，无扫描时按 1.92 个一级字格退用
+    toc_src_indent = round(1.92 * toc_l1_font, 2)
+    toc_heavy_rows: dict[str, list[str]] = {}
+    toc_scan_evidence: dict = {}
+    # 引导点几何（扫描实测：点距/点宽/相对行中心高低）；无扫描时用排版常用近似值
+    toc_dot_pitch, toc_dot_width, toc_dot_dy = 6.5, 2.8, 0.0
+    dot_pitches: list[float] = []
+    dot_widths: list[float] = []
+    dot_dys: list[float] = []
+    if scan_loader is not None and toc_infos:
+        import numpy as np
+        src_dxs = []
+        for p, ti in toc_infos:
+            gray = scan_loader(p)
+            rows = sorted(ti["rows"], key=lambda r: r["cy"])
+            entries = [r for r in rows if r["kind"] == "entry"]
+            page_left = min((r["x0"] for r in entries), default=None)
+            for r in rows:
+                # 引导点：行带内「孤立矮小墨迹块」（宽 1.5–5px、高 ≤6px）的相邻中心距 / 宽度 / 相对行中心高低
+                cy_v = r["cy"] * SCALE
+                by0 = max(0, int((cy_v - 0.45 * toc_pitch) / SCALE))
+                by1 = min(gray.shape[0], int((cy_v + 0.45 * toc_pitch) / SCALE))
+                bx0 = max(0, int(frame_left_scan + 0.5 * n_cw))
+                bx1 = min(gray.shape[1], int(frame_left_scan + frame_w_scan - 0.5 * n_cw))
+                band = gray[by0:by1, bx0:bx1] < 150
+                cols = band.sum(axis=0)
+                blobs: list[tuple[float, float, float]] = []
+                run0 = None
+                for i in range(len(cols) + 1):
+                    c = cols[i] if i < len(cols) else 0
+                    if c > 0 and run0 is None:
+                        run0 = i
+                    elif c == 0 and run0 is not None:
+                        w_v = (i - run0) * SCALE
+                        if 1.5 <= w_v <= 5.0:
+                            sub = band[:, run0:i]
+                            yy = np.where(sub.sum(axis=1) > 0)[0]
+                            if len(yy) and (yy[-1] - yy[0] + 1) * SCALE <= 6.0:
+                                blobs.append(((bx0 + (run0 + i - 1) / 2.0) * SCALE, w_v,
+                                              (by0 + (yy[0] + yy[-1]) / 2.0) * SCALE - cy_v))
+                        run0 = None
+                for i in range(len(blobs) - 1):
+                    d = blobs[i + 1][0] - blobs[i][0]
+                    if 4.5 <= d <= 10.5:
+                        dot_pitches.append(d)
+                        dot_widths.append(blobs[i][1])
+                        dot_dys.append(blobs[i][2])
+                if r["kind"] == "source" and page_left is not None:
+                    y0, y1 = int(r["y0"]), int(r["y1"])
+                    xa = max(0, int(page_left - 2 * n_cw))
+                    xb = min(gray.shape[1], int(r["x1"]) + 1)
+                    crop = gray[max(0, y0):y1 + 1, xa:xb] < 150
+                    cols = crop.sum(axis=0)
+                    xs = np.where(cols > 1)[0]
+                    if len(xs):
+                        dx = (xa + int(xs[0])) - page_left
+                        if 0 < dx < 0.35 * frame_w_scan:
+                            src_dxs.append(dx)
+                if r["kind"] == "entry":
+                    sc = _toc_heavy_score(gray, r["frags"][0])
+                    if sc is not None:
+                        toc_heavy_scores.append((p["page"], r["text"], sc))
+        if src_dxs:
+            toc_src_indent = round(st.median(src_dxs) * SCALE, 2)
+        if len(toc_heavy_scores) >= 4:
+            lo, hi, low = _two_means([s for _, _, s in toc_heavy_scores])
+            if lo > 1e-6 and hi >= 2.2 * lo and 0 < len(low) < len(toc_heavy_scores):
+                for i, (pg, txt, sc) in enumerate(toc_heavy_scores):
+                    if i not in low:
+                        toc_heavy_rows.setdefault(str(pg), []).append(txt)
+                toc_scan_evidence = {
+                    "toc_heavy_lo": round(lo, 3), "toc_heavy_hi": round(hi, 3),
+                    "toc_heavy_scores": [[t[:14], round(s, 3)] for _, t, s in toc_heavy_scores],
+                    "toc_source_indent_samples": len(src_dxs),
+                }
+        if dot_pitches:
+            toc_dot_pitch = round(st.median(dot_pitches), 2)
+            toc_dot_width = round(st.median(dot_widths), 2)
+            toc_dot_dy = round(st.median(dot_dys), 2)
+            toc_scan_evidence.update({"toc_dot_samples": len(dot_pitches),
+                                      "toc_dot_pitch_px": toc_dot_pitch,
+                                      "toc_dot_width_px": toc_dot_width,
+                                      "toc_dot_dy_px": toc_dot_dy})
+        if src_dxs:
+            toc_scan_evidence["toc_source_indent_samples"] = len(src_dxs)
 
     def px_from_cw(samples: list[float], default: float) -> float:
         if not samples:
@@ -419,9 +705,23 @@ def inverse_calibrate(pages: list[dict]) -> dict:
         "footnote_font_px": px_from_cw(fn_cws, small_font),
         "footnote_font_ratio": round(px_from_cw(fn_cws, small_font) / n_font, 3),
         "footnote_gap_px": round(st.median(fn_gaps) * SCALE, 2) if fn_gaps else 20.0,
-        "index_font_px": px_from_cw(idx_cws, n_font),
-        "index_font_ratio": round(px_from_cw(idx_cws, n_font) / n_font, 3),
-        "toc_line_height_px": round(st.median(toc_gaps) * SCALE, 2) if toc_gaps else n_lh,
+        # 目录页（按视觉行标定：行距/组间空行/两级字号/盒装缩进/大标题字距/粗重题名）
+        "index_font_px": toc_l1_font,
+        "index_font_ratio": round(toc_l1_font / n_font, 3),
+        "toc_line_height_px": toc_pitch,
+        "toc_l1_font_px": toc_l1_font,
+        "toc_l1_font_ratio": round(toc_l1_font / n_font, 3),
+        "toc_l2_font_px": toc_l2_font,
+        "toc_l2_font_ratio": round(toc_l2_font / n_font, 3),
+        "toc_group_gap_px": toc_group_gap,
+        "toc_box_indent_px": toc_box_indent,
+        "toc_box_wrap_px": toc_box_wrap,
+        "toc_source_indent_px": toc_src_indent,
+        "toc_heading_pitch_px": toc_head_pitch_px,
+        "toc_heavy_rows": toc_heavy_rows,
+        "toc_dot_pitch_px": toc_dot_pitch,
+        "toc_dot_width_px": toc_dot_width,
+        "toc_dot_dy_px": toc_dot_dy,
         "table_font_px": px_from_cw(tbl_cws, round(small_font * 0.96, 2)),
         "table_font_ratio": round(px_from_cw(tbl_cws, round(small_font * 0.96, 2)) / n_font, 3),
         "header_font_ratio": round(px_from_cw(hdr_cws, n_font) / n_font, 3),
@@ -458,6 +758,19 @@ def inverse_calibrate(pages: list[dict]) -> dict:
                                                    for q in (0.1, 0.5, 0.9)] if pt_cw_ratios else [],
             "pageno_samples": len(pn_y0),
             "indent_samples": len(indent_ratios),
+            "toc_pages": [p["page"] for p, _ in toc_infos],
+            "toc_gap_samples": len(toc_all_gaps),
+            "toc_gap_quantiles": [round(_q(toc_all_gaps, q) * SCALE, 1)
+                                  for q in (0.1, 0.5, 0.9)] if toc_all_gaps else [],
+            "toc_group_gap_samples": len(toc_pitch_big),
+            "toc_group_gap_quantiles": [round(_q(toc_pitch_big, q) * SCALE, 1)
+                                        for q in (0.1, 0.5, 0.9)] if toc_pitch_big else [],
+            "toc_l1_cw_samples": len(toc_l1_cws),
+            "toc_l2_cw_samples": len(toc_l2_cws),
+            "toc_box_indent_samples": len(toc_box_ind),
+            "toc_box_wrap_samples": len(toc_box_wraps),
+            "toc_heading_samples": len(toc_head_pitch),
+            **toc_scan_evidence,
             "block_reconciled": {p["page"]: [l["text"] for l in reconciled_lines(p)]
                                  for p in pages if reconciled_lines(p)},
         },

@@ -24,11 +24,13 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab_common import LAB  # noqa: E402
 from inverse_layout import (  # noqa: E402
+    TOC_LEADER_RE,
     _page_class as page_class,
     audit_layout,
     classify_tier,
     inverse_calibrate,
     is_page_number_line,
+    parse_toc,
     reconcile_block_lines,
     reconciled_lines,
 )
@@ -391,6 +393,29 @@ def render_body_line(l: dict, j: int, rule: dict, classes: list[str],
     return f'<div class="line cells {" ".join(classes)}" {line_meta(l, j)}>{txt}</div>'
 
 
+def toc_dots_html(run: str, dot_pitch: float) -> str:
+    """引导点串转 DOM：字符原样保留（可选中/复制/守恒），宽度按点数×标定点距定死，
+    底色透明、由同一套点阵背景绘制（与 .toc-fill 完全同点距同相位），只改样式不改字。"""
+    nd = sum(3 if c in "…⋯" else (1 if c in ".．" else 0) for c in run)
+    if nd <= 0:
+        return html.escape(run)
+    return f'<span class="toc-dots" style="width:{nd * dot_pitch:.2f}px">{html.escape(run)}</span>'
+
+
+def toc_text_html(s: str, dot_pitch: float) -> str:
+    """目录行文字转 DOM：引导点串包成 .toc-dots（只做样式归一），其余字符原样保留。"""
+    out: list[str] = []
+    pos = 0
+    for m in TOC_LEADER_RE.finditer(s):
+        if m.start() > pos:
+            out.append(html.escape(s[pos:m.start()]))
+        out.append(toc_dots_html(m.group(), dot_pitch))
+        pos = m.end()
+    if pos < len(s):
+        out.append(html.escape(s[pos:]))
+    return "".join(out)
+
+
 def merge_title_rows(p: dict, block_lines: dict, rule: dict) -> dict[tuple, list[dict]]:
     """全书统一的标题行预处理：合并同排碎片，并按几何+排版惯例判定标题层级。
 
@@ -504,6 +529,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
     flow, footnotes, anchors, table_blocks = [], [], [], []
     table_html_chars = 0
     flow_lines = flow_chars = table_lines = table_chars = pageno_lines = pageno_chars = anchor_chars = 0
+    toc_h = 0.0
     max_width_err = max_tail_overflow = 0.0
     para_starts = titles = notes = 0
     pageno_label = ""
@@ -595,26 +621,76 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 flow_chars += len(l["text"])
             continue
         if bt == "index":
-            # 目录同排左右碎片（标题与页码点线）合并为一条视觉行，避免竖排重复占行
-            by_row: list[list[dict]] = []
-            for l in bl:
-                yc = (l["bbox"][1] + l["bbox"][3]) / 2
-                if by_row and abs(yc - (by_row[-1][0]["bbox"][1] + by_row[-1][0]["bbox"][3]) / 2) <= 0.6 * cw_raw:
-                    by_row[-1].append(l)
+            # 目录页：视觉行成排 → 一级条目（左题名 + 引导点 + 右对齐作者/页码）/ 二级来源行
+            # （引导点起于缩进位、整行右对齐）/ 小资料盒装块（浮动标签 + 两行缩进正文），
+            # 组间空行由行网格间距标定；全部字符原样进入 DOM，守恒口径不变。
+            res = parse_toc(p, (p["width"] - rule["frame_width_scan_px"]) / 2,
+                            rule["frame_width_scan_px"], cw_raw)
+            heavy = set(rule.get("toc_heavy_rows", {}).get(str(p["page"]), []))
+
+            def toc_meta(frags: list[dict]) -> str:
+                if len(frags) == 1:
+                    return line_meta(frags[0], lines.index(frags[0]))
+                return merged_line_meta([(l, lines.index(l)) for l in frags])
+
+            def toc_row_html(r: dict, extra_cls: list[str]) -> str:
+                lv = {"entry": "lv1", "source": "lv2", "boxline": "lv3"}[r["kind"]]
+                cls = ["toc-row", lv] + extra_cls
+                if r["kind"] == "entry" and r["text"] in heavy:
+                    cls.append("toc-heavy")
+                if r.get("wrap"):
+                    cls.append("toc-wrap")
+                # 行内弹性结构：[主文] [OCR 引导点串（可裁短）] [CSS 点线填充（可伸缩）] [右对齐尾块]
+                left, right = r["left"], r["right"]
+                parts: list[str] = []
+                if r["kind"] == "source":
+                    m = TOC_LEADER_RE.match(right)
+                    if m:
+                        parts.append(toc_dots_html(m.group(), rule["toc_dot_pitch_px"]))
+                        right = right[m.end():]
+                    parts.append('<span class="toc-fill"></span>')
+                    if right:
+                        parts.append(f'<span class="toc-tail">{html.escape(right)}</span>')
+                elif right:
+                    m = re.search(r"[.．…⋯]+$", left)
+                    main, dotrun = (left[:m.start()], m.group()) if m else (left, "")
+                    m2 = TOC_LEADER_RE.match(right)
+                    if m2:
+                        dotrun += m2.group()
+                        right = right[m2.end():]
+                    if main:
+                        parts.append(f'<span class="toc-main">{toc_text_html(main, rule["toc_dot_pitch_px"])}</span>')
+                    if dotrun:
+                        parts.append(toc_dots_html(dotrun, rule["toc_dot_pitch_px"]))
+                    parts.append('<span class="toc-fill"></span>')
+                    if right:
+                        parts.append(f'<span class="toc-tail">{html.escape(right)}</span>')
                 else:
-                    by_row.append([l])
-            for seq in by_row:
-                seq = sort_reading(seq, 0.6 * cw_raw)
-                if len(seq) > 1:
-                    meta = merged_line_meta([(l, lines.index(l)) for l in seq])
-                    txt = "\u3000".join(l["text"] for l in seq)
+                    parts.append(f'<span class="toc-main">{html.escape(left)}</span>')
+                return f'<div class="{" ".join(cls)}" {toc_meta(r["frags"])}>{"".join(parts)}</div>'
+
+            for u in res["units"]:
+                gap_cls = ["toc-gap"] if u["gap_before"] else []
+                if u["type"] == "row":
+                    r = u["row"]
+                    flow.append(toc_row_html(r, gap_cls))
+                    flow_lines += len(r["frags"])
+                    flow_chars += sum(len(l["text"]) for l in r["frags"])
+                    toc_h += rule["toc_line_height_px"] + (rule["toc_group_gap_px"] if u["gap_before"] else 0.0)
                 else:
-                    meta = line_meta(seq[0], lines.index(seq[0]))
-                    txt = seq[0]["text"]
-                flow.append(f'<div class="line toc-line" {meta}'
-                            f' style="font-size:{rule["index_font_px"]:.2f}px">{html.escape(txt)}</div>')
-                flow_lines += len(seq)
-                flow_chars += sum(len(l["text"]) for l in seq)
+                    lb = u["label"]
+                    rows_html = "".join(toc_row_html(r, []) for r in u["rows"])
+                    flow.append(
+                        f'<div class="toc-box{" toc-gap" if u["gap_before"] else ""}">'
+                        f'<div class="toc-tag" {toc_meta(lb["frags"])}><span>{html.escape(lb["text"])}</span></div>'
+                        f'<div class="toc-boxbody">{rows_html}</div></div>')
+                    flow_lines += len(lb["frags"])
+                    flow_chars += sum(len(l["text"]) for l in lb["frags"])
+                    for r in u["rows"]:
+                        flow_lines += len(r["frags"])
+                        flow_chars += sum(len(l["text"]) for l in r["frags"])
+                    toc_h += (rule["toc_line_height_px"] * len(u["rows"])
+                              + (rule["toc_group_gap_px"] if u["gap_before"] else 0.0))
             continue
         if bt == "header":
             cjk = [l for l in bl if re.search(r"[\u4e00-\u9fff]", l["text"])]
@@ -813,8 +889,6 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             pred_h += 1.25 * rule["title_font_px"]
             if "title-last" in frag:
                 pred_h += rule["title_gap_bottom_px"]
-        elif 'class="line toc-line' in frag:
-            pred_h += rule["toc_line_height_px"]
         elif 'class="line byline' in frag:
             pred_h += 1.9 * body_fs
         elif 'class="line header' in frag:
@@ -833,6 +907,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             pass
     if footnotes:
         pred_h += len(footnotes) * small_lh + 8.0
+    pred_h += toc_h
     pred_h = round(pred_h, 2)
     natural_end = bool(body_lens and body_lens[-1] < 0.65 * target_em)
     short_line_ratio = round(sum(1 for n in body_lens if n < 6) / len(body_lens), 3) if body_lens else 0.0
@@ -867,7 +942,13 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
 def main() -> None:
     FULL = json.loads(DATA.read_text(encoding="utf-8"))
     PAGES = reconcile_block_lines(FULL["pages"])
-    rule = inverse_calibrate(PAGES)
+    def _scan_loader(pg: dict):
+        # 仅目录页标定用：读原扫描灰度图量粗重题名与二级引导点缩进（分类用，不决定版式位置）
+        import numpy as np
+        with Image.open(LAB / pg["scan"]) as im:
+            return np.asarray(im.convert("L"))
+
+    rule = inverse_calibrate(PAGES, scan_loader=_scan_loader)
     GS = float(rule.get("glyph_scale", 1.0))
 
     # 页码推算：正文页 pdf4..166 → 印刷 1..163（偏移 3）；目录 pdf2..3 → 1..2（偏移 1）
@@ -898,7 +979,13 @@ def main() -> None:
             f'--tfs:{rule["title_font_px"]}px;'
             f'--nfs:{rule["small_font_px"]}px;--nind:{rule["note_indent_em"]}em;'
             f'--ffs:{rule["small_font_px"]}px;--fg:{rule["footnote_gap_px"]}px;'
-            f'--tbf:{rule["table_font_px"]}px;--tlh:{rule["toc_line_height_px"]}px'
+            f'--tbf:{rule["table_font_px"]}px;--tlh:{rule["toc_line_height_px"]}px;'
+            f'--toc1:{rule["toc_l1_font_px"]}px;--toc2:{rule["toc_l2_font_px"]}px;'
+            f'--tocg:{rule["toc_group_gap_px"]}px;--toci2:{rule["toc_source_indent_px"]}px;'
+            f'--tocbi:{rule["toc_box_indent_px"]}px;--tocbwrap:{rule["toc_box_wrap_px"]}px;'
+            f'--tocbl:{rule["toc_l1_font_px"] * 0.38:.2f}px;--tocbw:{rule["toc_l1_font_px"] * 4.2:.2f}px;'
+            f'--tocbh:{rule["toc_l1_font_px"] * 2.14:.2f}px;--thp:{rule["toc_heading_pitch_px"]}px;'
+            f'--dotp:{rule["toc_dot_pitch_px"]}px;--dotw:{rule["toc_dot_width_px"]}px;--dotdy:0px'
         )
 
     html_only = "--html-only" in sys.argv  # 仅重渲染 HTML/JSON，跳过已有扫描缩略图与高清图
@@ -1035,13 +1122,37 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .line.note{{font-size:calc(var(--nfs) * var(--gs));color:#1f2937;line-height:var(--ntlh)}}
 .line.byline{{text-align:center;letter-spacing:1.4em;margin:.15em 0 .35em;font-size:calc(var(--lfs,var(--fs)) * var(--gs));line-height:calc(1.4 * var(--lfs,var(--fs)))}}
 .line.header{{text-align:center;font-weight:600;margin:0 0 .4em}}
-.line.toc-line{{line-height:var(--tlh);margin:0;white-space:nowrap}}
+.toc-row{{display:flex;align-items:baseline;height:var(--tlh);line-height:var(--tlh);margin:0;padding:0;white-space:nowrap;
+ font-size:calc(var(--toc1) * var(--gs));--ls1:calc(var(--toc1) * (1 - var(--gs)));--ls2:calc(var(--toc2) * (1 - var(--gs)));letter-spacing:var(--ls1)}}
+.toc-row.lv2,.toc-row.lv3{{font-size:calc(var(--toc2) * var(--gs));letter-spacing:var(--ls2)}}
+.toc-row.lv2{{padding-left:var(--toci2)}}
+.toc-row.lv3.toc-wrap{{padding-left:var(--tocbwrap)}}
+.toc-row.toc-heavy .toc-main{{font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;font-weight:700;-webkit-text-stroke:.02em}}
+.toc-row.toc-gap,.toc-box.toc-gap{{margin-top:var(--tocg)}}
+.toc-main,.toc-tail{{flex:0 0 auto;white-space:nowrap}}
+.toc-tail{{padding-left:.12em}}
+.toc-row.lv1 .toc-dots,.toc-row.lv3 .toc-dots{{margin-left:.15em}}
+.toc-row.lv1 .toc-tail{{font-size:calc(var(--toc2) * var(--gs));letter-spacing:var(--ls2)}}
+.toc-dots{{display:inline-block;flex:0 1 auto;min-width:0;clip-path:inset(0);color:transparent;-webkit-text-stroke:0;
+ background-image:radial-gradient(circle,#111827 0 calc(var(--dotw) / 2),transparent calc(var(--dotw) / 2 + .25px));
+ background-size:var(--dotp) var(--dotp);background-repeat:repeat-x;background-position:0 calc(50% + var(--dotdy))}}
+.toc-fill{{flex:1 1 0;min-width:0;align-self:stretch;
+ background-image:radial-gradient(circle,currentColor 0 calc(var(--dotw) / 2),transparent calc(var(--dotw) / 2 + .25px));
+ background-size:var(--dotp) var(--dotp);background-repeat:repeat-x;background-position:0 calc(50% + var(--dotdy))}}
+.toc-box{{display:flex;align-items:center}}
+.toc-tag{{flex:0 0 var(--tocbi);cursor:pointer}}
+.toc-tag>span{{display:flex;align-items:center;justify-content:center;height:var(--tocbh);width:var(--tocbw);margin-left:var(--tocbl);
+ border:1.8px solid #161616;border-radius:2px;font-size:calc(var(--toc1) * var(--gs));letter-spacing:.28em;padding-left:.28em;line-height:1;white-space:nowrap}}
+.toc-boxbody{{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}}
+.cls-toc .line.title{{letter-spacing:calc(var(--thp) - var(--tfs) * var(--gs));text-indent:calc(var(--thp) - var(--tfs) * var(--gs))}}
+.toc-row:hover,.toc-tag:hover{{background:#dbeafe}}
+.toc-row.active,.toc-tag.active{{background:#fef08a}}
 .line.cover-line{{text-align:center;font-size:2.1em;font-weight:700;letter-spacing:.3em;line-height:1.6}}
 .line.image-line{{text-align:center;font-size:1.4em;font-weight:700}}
 .line.meta-line{{font-size:.78em;white-space:normal;line-height:1.5;font-family:Consolas,monospace}}
 .line.bm-line{{text-align:left;white-space:nowrap;line-height:1.4;margin:0}}
 .pageno{{position:absolute;top:var(--pntf);font-size:calc(.72em * var(--gs));line-height:1;color:#222;font-weight:var(--fw)}}
-.pageno.left{{left:0}} .pageno.right{{right:0}}
+.pageno.left{{left:var(--pl)}} .pageno.right{{right:var(--pr)}}
 .pageno[data-inferred="1"]::after{{content:"?";color:#94a3b8;font-size:.75em}}
 .fn-zone{{margin-top:auto;font-size:var(--ffs);line-height:var(--nlh);border-top:1px solid #94a3b8;padding-top:.25em}}
 .line.fn{{display:flex;align-items:baseline;white-space:nowrap;line-height:var(--nlh)}}
@@ -1216,7 +1327,7 @@ function paintQuads(g,quads){{
 }}
 function clearHL(){{
  lastQuads=[];
- document.querySelectorAll('.line.active,.anchor.active,.native-table.active').forEach(e=>e.classList.remove('active'));
+ document.querySelectorAll('.line.active,.anchor.active,.native-table.active,.toc-row.active,.toc-tag.active').forEach(e=>e.classList.remove('active'));
  const g=$('hlg'+cur); if(g)g.innerHTML='';
  const m=$('msvg'); if(m)m.innerHTML='';
 }}
@@ -1269,7 +1380,7 @@ function openHi(){{
 }}
 function closeHi(){{$('modal').classList.remove('open');}}
 document.querySelectorAll('section.pg').forEach((sec,i)=>{{
- sec.querySelectorAll('.line,.anchor,.native-table,.table-cap span').forEach(el=>{{
+ sec.querySelectorAll('.line,.anchor,.native-table,.table-cap span,.toc-row,.toc-tag').forEach(el=>{{
   el.onclick=()=>{{
    clearHL();
    el.classList.add('active');
@@ -1306,7 +1417,7 @@ $('jump').onkeydown=e=>{{if(e.key==='Enter')$('go').click();}};
 $('slider').oninput=()=>show(+$('slider').value-1);
 $('copyBtn').onclick=()=>{{
  const txt=[];
- document.querySelectorAll('section.pg.show .frame .line,section.pg.show .frame .native-table').forEach(e=>{{
+ document.querySelectorAll('section.pg.show .frame .line,section.pg.show .frame .native-table,section.pg.show .frame .toc-row,section.pg.show .frame .toc-tag').forEach(e=>{{
   if(e.dataset.txt!==undefined)txt.push(e.dataset.txt);
  }});
  const pn=document.querySelector('section.pg.show .pageno');
@@ -1462,6 +1573,10 @@ show(q?Math.max(0,Math.min(STATS.length-1,+q-1)):0,true);
                                "paragraph_title_min_width_em",
                                "title_gap_top_px", "title_gap_bottom_px", "footnote_font_px",
                                "footnote_gap_px", "index_font_px", "table_font_px",
+                               "toc_line_height_px", "toc_l1_font_px", "toc_l2_font_px",
+                               "toc_group_gap_px", "toc_box_indent_px", "toc_box_wrap_px",
+                               "toc_source_indent_px", "toc_heading_pitch_px",
+                               "toc_dot_pitch_px", "toc_dot_width_px", "toc_dot_dy_px",
                                "pageno_even_pdf_left", "pageno_odd_pdf_left"]}, ensure_ascii=False))
     print("AUDIT", json.dumps(audit["summary"], ensure_ascii=False))
     print("TOTALS", json.dumps(totals, ensure_ascii=False))
