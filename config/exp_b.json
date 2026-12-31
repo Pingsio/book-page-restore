@@ -1,0 +1,12 @@
+{
+  "experiment": "B_lowcost_and_scale",
+  "description": "低成本档位预分类信号对比 + 单本页数规模对单页耗时的影响",
+  "runs": [
+    {"id": "B_flash_zhaoxia", "rel": "朝霞/朝霞1976.04.pdf", "pages": "1,2,15,21,51,63,83", "tier": "flash", "ocr_mode": "ocr"},
+    {"id": "B_basic_zhaoxia", "rel": "朝霞/朝霞1976.04.pdf", "pages": "1,2,15,21,51,63,83", "tier": "basic", "ocr_mode": "ocr"},
+    {"id": "B_std_noimg_zhaoxia", "rel": "朝霞/朝霞1976.04.pdf", "pages": "1,2,15,21,51,63,83", "tier": "standard", "ocr_mode": "ocr", "disable_image_analysis": true},
+    {"id": "S_xuexi_1", "rel": "学习与批判/学习与批判1974.01.pdf", "pages": "1"},
+    {"id": "S_xuexi_10", "rel": "学习与批判/学习与批判1974.01.pdf", "pages": "1-10"},
+    {"id": "S_xuexi_40", "rel": "学习与批判/学习与批判1974.01.pdf", "pages": "1-40"}
+  ]
+}

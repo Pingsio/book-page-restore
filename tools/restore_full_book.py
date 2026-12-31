@@ -1,0 +1,1475 @@
+"""完整册页级 1:1 确定性还原工作台：摘译 外国哲学历史经济 1975第1期（总第一期，168p）。
+
+口径（与实验基线一致）：
+- 输入 = MinerU standard 全功能扫描原生 middle_json 块（含 Table 模型结构化 HTML）
+        + 同套 PP-OCRv6 ch / seal 行级原始输出；扫描后零新增模型、零纠错、零剔噪。
+- 版心/字号/行距/标题/脚注/目录/表格/页码等全书唯一一套规则，一次标定、所有页共用；
+  扫描坐标只用于跨源对齐、结构分类与溯源锚点，不逐页跟随扫描漂移。
+- 表格由原生 table 块 HTML 渲染；seal 通道与未归属行脱流为溯源锚点（保留原始数据，可切换显示）。
+- 一页原图对应一页处理页，点击任一行/锚点高亮原图 quad。
+"""
+from __future__ import annotations
+
+import collections
+import html
+import json
+import re
+import statistics as st
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lab_common import LAB  # noqa: E402
+from inverse_layout import (  # noqa: E402
+    _page_class as page_class,
+    audit_layout,
+    classify_tier,
+    inverse_calibrate,
+    is_page_number_line,
+    reconcile_block_lines,
+    reconciled_lines,
+)
+
+RUN_ID = "O_1975_1_8dd9a93f"
+DATA = LAB / "exp_overnight" / RUN_ID / "full_ocr.json"
+OUT_DIR = LAB / "notes"
+IMG_DIR = OUT_DIR / "full_book_img"
+HI_DIR = OUT_DIR / "full_book_hi"
+IMG_DIR.mkdir(parents=True, exist_ok=True)
+HI_DIR.mkdir(parents=True, exist_ok=True)
+HI_WIDTH = 1600  # 原件高清放大视图宽度（仅弹窗按需加载，不进入并排对照）
+OUT_HTML = OUT_DIR / "full_book_compare.html"
+OUT_CHECK = LAB / "analysis" / "full_book_check.json"
+OUT_INVERSE = LAB / "analysis" / "inverse_layout.json"
+
+SCALE = 0.218  # 3604×5294 高分辨率扫描 → 786×1154 视图，与 10 页基线册 784×1152 同尺度
+
+DEFAULT_FONT_KEY = "neozhisong"      # 默认预览预设：霞鹜新致宋（书刊正文宋体）
+DEFAULT_FONT_WEIGHT = "900"          # 默认字重覆盖：900（与用户确认的预览预设一致）
+
+FONT_PRESETS = [
+    # 内嵌开源书刊/阅读字体（随 HTML 走，跨机一致）
+    {"key": "fandolbold", "label": "1. FandolSong Bold 粗书宋（现行基线）", "short": "FandolSong Bold",
+     "family": "FandolSongBold,serif", "weight": 400, "stroke": "0px", "src": "内嵌"},
+    {"key": "neozhisong", "label": "2. 霞鹜新致宋（书刊正文宋体）", "short": "霞鹜新致宋",
+     "family": "LXGWNeoZhiSong,serif", "weight": 400, "stroke": "0px", "src": "内嵌"},
+    {"key": "notoserif700", "label": "3. 思源宋体 Noto Serif SC 700（可变真粗）", "short": "思源宋体 700",
+     "family": "'Noto Serif SC',serif", "weight": 700, "stroke": "0px", "src": "内嵌"},
+    {"key": "wenkaigb", "label": "4. 霞鹜文楷 GB Medium（长文屏幕阅读）", "short": "霞鹜文楷 GB",
+     "family": "LXGWWenKaiGB,serif", "weight": 400, "stroke": "0px", "src": "内嵌"},
+    {"key": "fandolreg", "label": "5. FandolSong Regular 常规书宋", "short": "FandolSong Reg",
+     "family": "FandolSongReg,serif", "weight": 400, "stroke": "0px", "src": "内嵌"},
+    {"key": "notoserif400", "label": "6. 思源宋体 Noto Serif SC 400（可变常规）", "short": "思源宋体 400",
+     "family": "'Noto Serif SC',serif", "weight": 400, "stroke": "0px", "src": "内嵌"},
+    {"key": "noto700s", "label": "7. 思源宋体 700 + 描边 .3px（旧对照）", "short": "思源宋体 700 + .3px",
+     "family": "'Noto Serif SC',serif", "weight": 700, "stroke": "0.3px", "src": "内嵌"},
+    # Windows 系统自带书刊字体（零体积，但依赖本机安装）
+    {"key": "simsun700", "label": "8. 中易粗宋 SimSun 700（系统）", "short": "中易粗宋 700",
+     "family": 'SimSun,"宋体",serif', "weight": 700, "stroke": "0px", "src": "系统"},
+    {"key": "simsun400", "label": "9. 中易宋体 SimSun 400（系统）", "short": "中易宋体 400",
+     "family": 'SimSun,"宋体",serif', "weight": 400, "stroke": "0px", "src": "系统"},
+    {"key": "kaiti", "label": "10. 楷体 KaiTi（系统·古籍/引文）", "short": "楷体 KaiTi",
+     "family": 'KaiTi,"楷体",serif', "weight": 400, "stroke": "0px", "src": "系统"},
+    {"key": "fangsong", "label": "11. 仿宋 FangSong（系统·注释/公文）", "short": "仿宋 FangSong",
+     "family": 'FangSong,"仿宋",serif', "weight": 400, "stroke": "0px", "src": "系统"},
+    {"key": "pmingliu", "label": "12. 新细明体 PMingLiU（系统·港台书刊）", "short": "新细明体",
+     "family": 'PMingLiU,"新细明体",serif', "weight": 400, "stroke": "0px", "src": "系统"},
+]
+
+class TableSanitizer(HTMLParser):
+    """只保留原生 Table 模型输出的表格骨架与 colspan/rowspan，剔除样式/脚本。"""
+    ALLOWED = {"table", "tr", "td", "th"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.text_chars = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.ALLOWED:
+            a = "".join(f' {k}="{int(v)}"' for k, v in attrs
+                        if k in {"colspan", "rowspan"} and str(v).isdigit())
+            self.out.append(f"<{tag}{a}>")
+
+    def handle_endtag(self, tag):
+        if tag in self.ALLOWED:
+            self.out.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        self.out.append(html.escape(data))
+        self.text_chars += len(data)
+
+
+def sanitize_table(raw: str) -> tuple[str, int]:
+    s = TableSanitizer()
+    s.feed(raw or "")
+    s.close()
+    return "".join(s.out), s.text_chars
+
+
+def sort_reading(lines: list[dict], band: float) -> list[dict]:
+    """同一视觉行按 x 排序、行间按 y 排序：修正 OCR 行序中同排左右碎片颠倒。"""
+    if len(lines) <= 1:
+        return list(lines)
+    ordered = sorted(lines, key=lambda l: (l["bbox"][1] + l["bbox"][3]) / 2)
+    rows: list[list[dict]] = []
+    for l in ordered:
+        yc = (l["bbox"][1] + l["bbox"][3]) / 2
+        if rows and abs(yc - (rows[-1][0]["bbox"][1] + rows[-1][0]["bbox"][3]) / 2) <= band:
+            rows[-1].append(l)
+        else:
+            rows.append([l])
+    return [l for row in rows for l in sorted(row, key=lambda x: x["bbox"][0])]
+
+
+def table_colgroup(clean_html: str) -> tuple[int, str]:
+    """由原生表格单元格文本长度确定列宽比例（内容驱动，不取扫描坐标）。"""
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", clean_html, re.I | re.S)
+    ncols = max((len(re.findall(r"<t[dh]\b", r, re.I)) for r in rows), default=0)
+    if ncols < 2:
+        return ncols, ""
+    weights = [1.0] * ncols
+    for r in rows:
+        cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r, re.I | re.S)
+        for k, c in enumerate(cells[:ncols]):
+            txt = re.sub(r"<[^>]+>", "", c).strip()
+            weights[k] = max(weights[k], min(24.0, len(txt)))
+    total = sum(weights)
+    widths = [max(10.0, w / total * 100) for w in weights]
+    s = sum(widths)
+    widths = [w / s * 100 for w in widths]
+    return ncols, "<colgroup>" + "".join(f'<col style="width:{w:.1f}%">' for w in widths) + "</colgroup>"
+
+
+def cell_widths(text: str, target_em: float, fill: bool = True) -> list[float]:
+    """汉字固定 1em；超出内容框的行从标点占格（0.5–1em）扣减，字距恒定。"""
+    import unicodedata as ud
+    n = len(text)
+    pidx = [i for i, c in enumerate(text) if ud.category(c).startswith("P")]
+    widths = [1.0] * n
+    excess = n - target_em
+    if excess > 0:
+        cut = min(excess, 0.5 * len(pidx))
+        if pidx:
+            for i in pidx:
+                widths[i] -= cut / len(pidx)
+        rem = excess - cut
+        if rem > 0:
+            denom = n - cut
+            widths = [w * target_em / denom for w in widths]
+    elif excess < 0 and fill:
+        add = -excess / n
+        widths = [w + add for w in widths]
+    return widths
+
+
+def normalize_page_no(text: str) -> tuple[str, str | None]:
+    """统一为 ·NN·；返回 (显示文本, 识别数字或 None)。"""
+    digits = re.sub(r"\D", "", text)
+    return (f"·{digits}·", digits) if digits else (text.strip(), None)
+
+
+def _legacy_calibrate(pages: list[dict]) -> dict:
+    """历史标定实现（仅作对照保留，不参与渲染）。"""
+    body, base_xs, x1s, ws, gaps = [], [], [], [], []
+    plain_first_y0, pageno_y1, title_y0, title_h, title_to_body = [], [], [], [], []
+    fn_ratios, fn_gaps, idx_ratios, tbl_ratios, back_ratios, hdr_ratios, toc_gaps = [], [], [], [], [], [], []
+    side_votes = collections.Counter()
+    note_indents, note_ratios = [], []
+    page_cw_ratios: list[tuple[int, float]] = []
+
+    for p in pages:
+        W, H = p["width"], p["height"]
+        cls = page_class(p)
+        L = [l for l in p["lines"] if l["channel"] == "ch"]
+        T = [l for l in L if "title" in (l["block_type"] or "")]
+        PN = [l for l in L if l["block_type"] == "page_number"]
+        for pn in PN:
+            pageno_y1.append(pn["bbox"][3])
+            side_votes[(p["page"] % 2, pn["bbox"][0] < W / 2)] += 1
+        if cls == "metadata":
+            continue
+        if cls == "back-matter":
+            for l in L:
+                if l["text"] and len(l["text"]) >= 3:
+                    back_ratios.append((l["bbox"][2] - l["bbox"][0]) / len(l["text"]))
+            continue
+        body_L = [l for l in L if l["block_type"] == "text"]
+        if not body_L:
+            continue
+        base_x = st.median(sorted(l["bbox"][0] for l in body_L)[:max(3, len(body_L) // 2)])
+        ys = []
+        long_r = []
+        for l in L:
+            x0, y0, x1, y1 = l["bbox"]
+            ww, hh, c = x1 - x0, y1 - y0, len(l["text"])
+            cw = ww / c if c else 0
+            if l["block_type"] == "text" and cls != "toc" and c >= 18 and ww > 0.5 * W and 0.05 * H < y0 < 0.9 * H:
+                body.append((ww, hh, c))
+                base_xs.append(base_x)
+                x1s.append(x1)
+                ws.append(cw)
+                ys.append((y0 + y1) / 2)
+                long_r.append(cw)
+            if cw > 0:
+                if l["block_type"] == "page_footnote" and len(l["text"]) >= 10:
+                    fn_ratios.append(cw)
+                elif l["block_type"] == "index" and len(l["text"]) >= 10:
+                    idx_ratios.append(cw)
+                elif l["block_type"] == "table" and len(l["text"]) >= 3 and ww < 0.8 * W:
+                    tbl_ratios.append(cw)
+                elif l["block_type"] == "header" and len(l["text"]) >= 2:
+                    hdr_ratios.append(cw)
+        ys.sort()
+        gaps += [b - a for a, b in zip(ys, ys[1:]) if 0.015 * H < b - a < 0.06 * H]
+        if cls == "toc":
+            iys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in L if l["block_type"] == "index")
+            toc_gaps += [b - a for a, b in zip(iys, iys[1:]) if 0.015 * H < b - a < 0.06 * H]
+        if long_r and cls == "body":
+            page_cw_ratios.append((p["page"], st.median(long_r) / st.median(ws)))
+        b0, b1 = min(l["bbox"][1] for l in body_L), max(l["bbox"][3] for l in body_L)
+        # 只取页顶主标题（上 28% 纸面）标定标题间距，避免页中小标题污染天头与正文起点
+        top_titles = [t for t in T if t["bbox"][1] < 0.28 * H and t["bbox"][1] < b0]
+        if top_titles:
+            t0, t1 = min(t["bbox"][1] for t in top_titles), max(t["bbox"][3] for t in top_titles)
+            title_y0.append(t0)
+            title_h.append(t1 - t0)
+            if b0 > t1:
+                title_to_body.append(b0 - t1)
+        elif cls == "body" and b0 < 0.35 * H:
+            plain_first_y0.append(b0)
+        fn_L = [l for l in L if l["block_type"] == "page_footnote"]
+        if fn_L:
+            fn_gaps.append(min(l["bbox"][1] for l in fn_L) - b1)
+        if cls == "body":
+            seen = set()
+            for l in body_L:
+                k = l.get("block_index")
+                if k in seen:
+                    continue
+                seen.add(k)
+                dx = l["bbox"][0] - base_x
+                if dx > 3 * st.median(ws) and l["text"]:
+                    bw = (l["bbox"][2] - l["bbox"][0]) / len(l["text"])
+                    if bw > 0:
+                        note_indents.append(dx / bw)
+                        note_ratios.append(bw / st.median(ws))
+
+    pw, ph = round(pages[0]["width"] * SCALE, 2), round(pages[0]["height"] * SCALE, 2)
+    cw_raw = st.median(ws)
+    frame_w = round((st.median(x1s) - st.median(base_xs)) * SCALE, 2)
+    font = round(frame_w / st.median([b[2] for b in body]), 2)
+    title_ratio = round(st.median(title_h) / cw_raw, 3)
+    title_font = round(font * title_ratio, 2)
+    # 页级两档正文：全书绝大多数页字宽比≈1.0，少数密排页≈0.86（原书真实差异）
+    dense_ratios = [r for _, r in page_cw_ratios if r < 0.92]
+    dense_ratio = round(st.median(dense_ratios), 3) if dense_ratios else 1.0
+    dense_font = round(font * dense_ratio, 2)
+    # 小字档（出处/落款/脚注）全书唯一；由原生 page_footnote 与缩进出处的字宽比联合标定
+    small_samples = [v / cw_raw for v in fn_ratios] + note_ratios
+    small_ratio = round(st.median(small_samples), 3) if small_samples else 0.86
+    small_font = round(font * small_ratio, 2)
+    # 页面文字安全框：正文最低不得压过页码顶；全书一次标定唯一行距上限
+    frame_top = st.median(plain_first_y0) * SCALE
+    safe_h = st.median(pageno_y1) * SCALE - frame_top - 0.72 * font - 12.0
+    lh_candidates = []
+    for p in pages:
+        if page_class(p) in {"cover", "metadata", "back-matter"}:
+            continue
+        L = [l for l in p["lines"] if l["channel"] == "ch"]
+        nb = sum(1 for l in L if l["block_type"] in {"text", "header"})
+        ni = sum(1 for l in L if l["block_type"] == "index")
+        nt = sum(1 for l in L if l["block_type"] in {"doc_title", "paragraph_title"})
+        tbls = [b for b in p["blocks"] if b["type"] == "table" and str(b.get("text") or "").startswith("<table")]
+        ntr = sum(len(re.findall(r"<tr", str(b.get("text") or ""))) for b in tbls)
+        units = nb + ni + 0.75 * ntr
+        fixed = nt * (title_font + (st.median(title_to_body) * SCALE if title_to_body else 20.0)) + len(tbls) * 12.0
+        if units > 0:
+            lh_candidates.append((safe_h - fixed) / units)
+    lh_scan = st.median(gaps) * SCALE
+    lh_cap = min(lh_candidates) * 0.96 if lh_candidates else lh_scan
+    line_height = round(min(lh_scan, lh_cap), 2)
+    rule = {
+        "scale": SCALE,
+        "body_samples": len(body),
+        "chars_per_line_med": st.median([b[2] for b in body]),
+        "char_w_px": round(cw_raw, 2),
+        "line_gap_px": round(st.median(gaps), 2),
+        "font_px": font,
+        "dense_font_px": dense_font,
+        "dense_ratio": dense_ratio,
+        "dense_threshold": 0.92,
+        "dense_pages": [pg for pg, r in page_cw_ratios if r < 0.92],
+        "small_font_px": small_font,
+        "small_font_ratio": small_ratio,
+        "line_height_px": line_height,
+        "safe_content_px": round(safe_h, 2),
+        "frame_width_px": frame_w,
+        "paper_width_px": pw,
+        "paper_height_px": ph,
+        "frame_left_px": round((pw - frame_w) / 2, 2),
+        "frame_right_px": round((pw - frame_w) / 2, 2),
+        "frame_top_px": round(st.median(plain_first_y0) * SCALE, 2),
+        "frame_bottom_px": round(ph - st.median(pageno_y1) * SCALE, 2),
+        "indent_px": round(2 * font, 2),
+        "para_gap_px": 0.0,
+        "title_font_ratio": title_ratio,
+        "title_font_px": title_font,
+        # 统一天头：有标题页同样从版心顶部起排，避免标题绝对 y 重复下推整页压页码
+        "title_gap_top_px": 0.0,
+        "title_gap_bottom_px": round(st.median(title_to_body) * SCALE, 2) if title_to_body else 20.0,
+        "pageno_bottom_px": 0.0,
+        "footnote_font_ratio": round(st.median(fn_ratios) / cw_raw, 3) if fn_ratios else 1.0,
+        "footnote_font_px": round(font * (st.median(fn_ratios) / cw_raw), 2) if fn_ratios else font,
+        "footnote_gap_px": round(st.median(fn_gaps) * SCALE, 2) if fn_gaps else 20.0,
+        "index_font_ratio": round(st.median(idx_ratios) / cw_raw, 3) if idx_ratios else 1.0,
+        "index_font_px": round(font * (st.median(idx_ratios) / cw_raw), 2) if idx_ratios else font,
+        "toc_line_height_px": line_height,
+        "table_font_ratio": round(st.median(tbl_ratios) / cw_raw, 3) if tbl_ratios else 1.0,
+        "table_font_px": round(font * (st.median(tbl_ratios) / cw_raw), 2) if tbl_ratios else font,
+        "header_font_ratio": round(st.median(hdr_ratios) / cw_raw, 3) if hdr_ratios else 1.0,
+        "back_font_ratio": round(st.median(back_ratios) / cw_raw, 3) if back_ratios else 1.0,
+        "note_blocks": len(note_indents),
+        "note_indent_em": round(st.median(note_indents), 1) if note_indents else 8.0,
+        "note_font_ratio": round(st.median(note_ratios), 3) if note_ratios else 1.0,
+        "note_font_px": round(font * (st.median(note_ratios) if note_ratios else 1.0), 2),
+        # 页码位置奇偶规则：由原生 page_number 行相对页宽中线投票标定
+        "pageno_even_pdf_left": bool(side_votes[(0, True)] > side_votes[(0, False)]),
+        "pageno_odd_pdf_left": bool(side_votes[(1, True)] > side_votes[(1, False)]),
+        "pageno_side_votes": {f"{k[0]}_{k[1]}": v for k, v in side_votes.items()},
+        "col_count": 1,
+    }
+    return rule
+
+
+def line_meta(l: dict, j: int) -> str:
+    quad = ",".join(f"{q[0]:.0f},{q[1]:.0f}" for q in l["quad"])
+    is_blk = l.get("origin") == "block"
+    title = (f'原生块补行（行级 OCR 漏检）: {l["block_type"] or "未归属"} · {len(l["text"])} 字'
+             if is_blk else
+             f'原生: {l["block_type"] or "未归属"} / {l["channel"]} · {len(l["text"])} 字 · 置信度 {l["conf"]}')
+    return (
+        f'data-i="{j}" data-chars="{len(l["text"])}" '
+        f'data-bbox="{",".join(str(round(v)) for v in l["bbox"])}" '
+        f'data-quad="{quad}" data-ch="{l["channel"]}" '
+        f'data-bt="{l["block_type"] or "unlabeled"}"'
+        + (f' data-origin="block"' if is_blk else '')
+        + f' data-txt="{html.escape(l["text"], quote=True)}" title="{title}"'
+    )
+
+
+def merged_line_meta(group: list[tuple[dict, int]]) -> str:
+    """合并同一视觉行的多个 OCR 行，只输出一组规范属性，额外 quad 供多选高亮。"""
+    first, j0 = group[0]
+    quad = ",".join(f"{q[0]:.0f},{q[1]:.0f}" for q in first["quad"])
+    extra = [";".join(",".join(f"{q[0]:.0f},{q[1]:.0f}" for q in l["quad"])
+                      for l, _ in group[1:])] if len(group) > 1 else []
+    txt = "  ".join(l["text"] for l, _ in group)
+    return (
+        f'data-i="{",".join(str(j) for _, j in group)}" data-chars="{sum(len(l["text"]) for l, _ in group)}" '
+        f'data-bbox="{",".join(str(round(v)) for v in first["bbox"])}" '
+        f'data-quad="{quad}"'
+        + (f' data-extra-quads="{extra[0]}"' if extra else "")
+        + f' data-ch="{first["channel"]}" data-bt="{first["block_type"] or "unlabeled"}"'
+        f' data-txt="{html.escape(txt, quote=True)}"'
+        f' title="原生合并 {len(group)} 行 · {sum(len(l["text"]) for l, _ in group)} 字 · 点击高亮全部原字框"'
+    )
+
+
+def render_body_line(l: dict, j: int, rule: dict, classes: list[str],
+                     font_em: float = 1.0, target_em: float | None = None,
+                     fill: bool = False) -> str:
+    tgt = target_em if target_em is not None else rule["frame_width_px"] / rule["font_px"] / font_em
+    ws = cell_widths(l["text"], tgt - (2.0 / font_em if "para-start" in classes else 0.0), fill=fill)
+    txt = "".join(
+        f'<span style="width:{w:.4f}em;flex:0 0 {w:.4f}em">{html.escape(ch)}</span>'
+        for ch, w in zip(l["text"], ws)
+    )
+    return f'<div class="line cells {" ".join(classes)}" {line_meta(l, j)}>{txt}</div>'
+
+
+def merge_title_rows(p: dict, block_lines: dict, rule: dict) -> dict[tuple, list[dict]]:
+    """全书统一的标题行预处理：合并同排碎片，并按几何+排版惯例判定标题层级。
+
+    main     一级标题：位于页首标题带，下沉 title_top_px，大字号加粗
+    subtitle 标题区附属行（署名/出处）：与正文同流，不额外留白
+    compact  编号/附录条目：与正文同号加粗，上下不空行
+    section  独立小节标题：与正文同号加粗，上下各空 paragraph_title_blank_px
+    """
+    main_lo = rule["title_top_px"] - 0.02 * rule["paper_height_px"]
+    main_hi = rule["title_top_px"] + 0.025 * rule["paper_height_px"]
+    zone_hi = (rule["title_top_px"] + 1.25 * rule["title_font_px"]
+               + rule["title_gap_bottom_px"] + rule["normal_line_height_px"])
+    numbered = re.compile(r"^\s*(附录|[0-9]+[\.、．])")
+    band = 0.6 * rule["char_w_px"]
+    ch_lines = [l for l in p["lines"] if l["channel"] == "ch"]
+    pn_ids = {id(l) for l in ch_lines if is_page_number_line(p, l, rule)}
+    raw: list[dict] = []
+    for (bt, idx), bl in block_lines.items():
+        if bt not in {"doc_title", "paragraph_title"}:
+            continue
+        bl = [l for l in bl if re.search(r"[\u4e00-\u9fff]", l["text"])]
+        grouped: list[list[dict]] = []
+        for l in sorted(bl, key=lambda x: (x["bbox"][1] + x["bbox"][3]) / 2):
+            yc = (l["bbox"][1] + l["bbox"][3]) / 2
+            if grouped and abs(yc - (grouped[-1][0]["bbox"][1] + grouped[-1][0]["bbox"][3]) / 2) <= band:
+                grouped[-1].append(l)
+            else:
+                grouped.append([l])
+        for g in grouped:
+            g = sort_reading(g, band)
+            raw.append({
+                "key": (bt, idx), "bt": bt, "group": g,
+                "text": "\u3000".join(l["text"].strip() for l in g),
+                "y0": min(l["bbox"][1] for l in g) * SCALE,
+            })
+    raw.sort(key=lambda r: (r["y0"], r["group"][0]["bbox"][0]))
+    # 一级标题必须是本页最早的内容行：前面已有正文的标题只能是文中标题
+    first_content_y = min((l["bbox"][1] * SCALE for l in ch_lines
+                           if id(l) not in pn_ids and l["text"]), default=0.0)
+    main_key = None
+    for i, r in enumerate(raw):
+        in_main = (main_lo <= r["y0"] <= main_hi
+                   and r["y0"] - first_content_y <= 0.02 * rule["paper_height_px"])
+        in_zone = main_lo <= r["y0"] <= zone_hi
+        if i == 0 and in_main:
+            r["level"] = "main"
+            main_key = r["key"]
+        elif r["bt"] == "doc_title" or (main_key is not None and r["key"] == main_key):
+            r["level"] = "main"
+        elif main_key is not None and in_zone and len(r["text"]) <= 24 and not re.search(r"[。！？]", r["text"]):
+            r["level"] = "subtitle"
+        elif numbered.match(r["text"]):
+            r["level"] = "compact"
+        else:
+            r["level"] = "section"
+    out: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for r in raw:
+        out[r["key"]].append(r)
+    return out
+
+
+def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, dict]:
+    cls = page_class(p, rule)
+    W, H = p["width"], p["height"]
+    lines = p["lines"]
+    ch_lines = [l for l in lines if l["channel"] == "ch"]
+    cw_raw = rule["char_w_px"]
+    # 页码行按全册统一规则识别（原生标签 + 页码带几何），不受 MinerU 偶发错标影响
+    pn_ids = {id(l) for l in ch_lines if is_page_number_line(p, l, rule)}
+
+    # 原生块按 y 排序（MinerU 2.0 的 blocks 非阅读顺序）
+    blocks = sorted(p["blocks"], key=lambda b: (b["bbox_px"][1], b["bbox_px"][0]))
+    block_lines: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for l in ch_lines:
+        block_lines[(l["block_type"], l.get("block_index"))].append(l)
+    cw_raw = rule["char_w_px"]
+    for k in block_lines:
+        block_lines[k] = sort_reading(block_lines[k], 0.6 * cw_raw)
+    title_rows = merge_title_rows(p, block_lines, rule)
+    has_doc_title = any(r["level"] == "main" for rows in title_rows.values() for r in rows)
+    top_px = rule["title_top_px"] if has_doc_title else rule["frame_top_px"]
+    content_px = round(rule["pageno_top_px"] - top_px, 2)
+    # 原生 table 块 bbox 内、未对齐到任何原生块的 ch 行 → 表格列头 caption（仍保留溯源）
+    table_cap: dict[int, list[dict]] = collections.defaultdict(list)
+    for l in ch_lines:
+        if id(l) in pn_ids or l["block_type"] is not None:
+            continue
+        cx, cy = (l["bbox"][0] + l["bbox"][2]) / 2, (l["bbox"][1] + l["bbox"][3]) / 2
+        for b in blocks:
+            if b["type"] != "table":
+                continue
+            x0, y0, x1, y1 = b["bbox_px"]
+            if x0 <= cx <= x1 and y0 - 1.5 * cw_raw <= cy <= y1:
+                table_cap[b.get("index")].append(l)
+                break
+
+    def emit_cells(l: dict, cls: list[str], fs: float, tgt: float,
+                   fill: bool = False, pad_em: float = 0.0,
+                   meta_override: str | None = None) -> str:
+        """字格步进由基准字号 fs 定死为 px（位置/对齐不变）；字形大小独立由 --gs 倍率微调。"""
+        ws = cell_widths(l["text"], tgt, fill=fill)
+        txt = "".join(
+            f'<span style="width:{w * fs:.4f}px;flex:0 0 {w * fs:.4f}px">{html.escape(ch)}</span>'
+            for ch, w in zip(l["text"], ws)
+        )
+        style = (f' style="--lfs:{fs:.3f}px;'
+                 + (f'padding-left:{pad_em * fs:.2f}px' if pad_em else '') + '"')
+        meta = meta_override or line_meta(l, lines.index(l))
+        return f'<div class="line cells {" ".join(cls)}" {meta}{style}>{txt}</div>'
+
+    flow, footnotes, anchors, table_blocks = [], [], [], []
+    table_html_chars = 0
+    flow_lines = flow_chars = table_lines = table_chars = pageno_lines = pageno_chars = anchor_chars = 0
+    max_width_err = max_tail_overflow = 0.0
+    para_starts = titles = notes = 0
+    pageno_label = ""
+    pageno_inferred = False
+
+    pn_seen = [l for l in ch_lines if id(l) in pn_ids]
+    if pn_seen:
+        raw = " ".join(l["text"] for l in pn_seen)
+        label, num = normalize_page_no(raw)
+        if num is None and inferred_pageno:
+            label, pageno_inferred = inferred_pageno, True
+        pageno_label = label
+        pageno_lines += len(pn_seen)
+        pageno_chars += sum(len(l["text"]) for l in pn_seen)
+
+    body_L = [l for l in ch_lines if l["block_type"] == "text" and id(l) not in pn_ids]
+    base_x = st.median(sorted(l["bbox"][0] for l in body_L)[:max(3, len(body_L) // 2)]) if body_L else 0.0
+    # 页级档位：由逆向标定的两档字格中心判定，整页统一、零逐行缩放
+    tier = classify_tier(p, rule)
+    fr_raw = rule["frame_width_px"] / SCALE
+    page_long = [((l["bbox"][2] - l["bbox"][0]) / len(l["text"])) / cw_raw
+                 for l in body_L if len(l["text"]) >= 18 and (l["bbox"][2] - l["bbox"][0]) > 0.7 * fr_raw]
+    page_ratio = st.median(page_long) if page_long else 1.0
+    body_fs = rule["dense_font_px"] if tier == "dense" else rule["normal_font_px"]
+    body_lh = rule["dense_line_height_px"] if tier == "dense" else rule["normal_line_height_px"]
+    target_em = round(rule["frame_width_px"] / body_fs, 3)
+    small_fs = rule["small_font_px"]
+    small_lh = rule["small_line_height_px"]   # 脚注行距
+    note_lh = rule["note_line_height_px"]     # 出处/落款小字行距
+    small_tgt = round(rule["frame_width_px"] / small_fs, 3)
+
+    small_txt = re.compile(r"摘译自|摘译|译组|翻译|整理|讲话|电\)|电）|评论员|季刊|月刊|周刊|时报|《[^》]{1,30}》\s*[)）]|译\s*[)）]")
+    small_open = re.compile(r"^\s*[（(\[〔【]")
+
+    def is_small_block(bl: list[dict]) -> bool:
+        if not bl:
+            return False
+        txt = " ".join(l["text"] for l in bl)
+        has_sentence_end = bool(re.search(r"[。！？]", txt))
+        starts_bracket = bool(small_open.match(bl[0]["text"]))
+        ends_bracket = txt.rstrip().endswith((")", "）", "]", "〕", "】"))
+        # 出处/落款整块：括号包裹 + 出处信号 + 不含正文句末标点
+        if (starts_bracket or ends_bracket) and small_txt.search(txt) and not has_sentence_end and len(bl) <= 4:
+            return True
+        # 横排分离署名碎片（如 p4「闪」「熙」）
+        if len(bl) <= 3 and all(0 < len(l["text"].strip()) <= 2 for l in bl) and not re.search(r"[。！？，、]", txt):
+            return True
+        # 几何兜底：整块相对本页正文明显缩进且字格明显更窄，且非正文句
+        b0 = bl[0]["bbox"][0] - base_x
+        cw_b = st.median([(l["bbox"][2] - l["bbox"][0]) / len(l["text"]) / cw_raw
+                          for l in bl if l["text"]]) if bl else 1.0
+        return (not has_sentence_end and b0 > 3.0 * cw_raw and cw_b < 0.92 * page_ratio)
+
+    for b in blocks:
+        bt = b["type"]
+        bl = [l for l in block_lines.get((bt, b.get("index")), []) if id(l) not in pn_ids]
+        if bt == "page_number":
+            continue  # 已由全书统一页码识别处理（含标签错分为 text 的页码行）
+        if bt in {"footer", "equation"}:
+            # 原生块存在但非正文内容（本册为电子档脚注残留/公式误判），保留为锚点
+            continue
+        if bt == "table":
+            clean, html_chars = sanitize_table(str(b.get("text") or ""))
+            if clean.startswith("<table"):
+                bbox_attr = ",".join(str(round(v)) for v in b["bbox_px"])
+                ncols, cg = table_colgroup(clean)
+                clean = clean.replace(">", ">" + cg, 1)
+                caps = sort_reading(table_cap.get(b.get("index"), []), 0.6 * cw_raw)
+                cap_html = ""
+                if caps:
+                    cap_html = '<div class="table-cap">' + "".join(
+                        f'<span {line_meta(l, lines.index(l))}>{html.escape(l["text"])}</span>'
+                        for l in caps) + '</div>'
+                    table_chars += sum(len(l["text"]) for l in caps)
+                    table_lines += len(caps)
+                tbl_txt = html.escape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", clean)).strip(), quote=True)
+                flow.append(f'<div class="native-table" data-bt="table" data-block-bbox="{bbox_attr}" '
+                            f'data-html-chars="{html_chars}" data-txt="{tbl_txt}">{cap_html}{clean}</div>')
+                table_blocks.append(b.get("index"))
+                table_html_chars += html_chars
+            table_lines += len(bl)
+            table_chars += sum(len(l["text"]) for l in bl)
+            continue
+        if bt == "page_footnote":
+            for k, l in enumerate(bl):
+                last = k == len(bl) - 1
+                footnotes.append(emit_cells(l, ["fn"], small_fs, small_tgt, fill=not last))
+                flow_lines += 1
+                flow_chars += len(l["text"])
+            continue
+        if bt == "index":
+            # 目录同排左右碎片（标题与页码点线）合并为一条视觉行，避免竖排重复占行
+            by_row: list[list[dict]] = []
+            for l in bl:
+                yc = (l["bbox"][1] + l["bbox"][3]) / 2
+                if by_row and abs(yc - (by_row[-1][0]["bbox"][1] + by_row[-1][0]["bbox"][3]) / 2) <= 0.6 * cw_raw:
+                    by_row[-1].append(l)
+                else:
+                    by_row.append([l])
+            for seq in by_row:
+                seq = sort_reading(seq, 0.6 * cw_raw)
+                if len(seq) > 1:
+                    meta = merged_line_meta([(l, lines.index(l)) for l in seq])
+                    txt = "\u3000".join(l["text"] for l in seq)
+                else:
+                    meta = line_meta(seq[0], lines.index(seq[0]))
+                    txt = seq[0]["text"]
+                flow.append(f'<div class="line toc-line" {meta}'
+                            f' style="font-size:{rule["index_font_px"]:.2f}px">{html.escape(txt)}</div>')
+                flow_lines += len(seq)
+                flow_chars += sum(len(l["text"]) for l in seq)
+            continue
+        if bt == "header":
+            cjk = [l for l in bl if re.search(r"[\u4e00-\u9fff]", l["text"])]
+            primary = max(cjk, key=lambda x: sum(1 for c in x["text"] if "\u4e00" <= c <= "\u9fff")) if cjk else None
+            for l in bl:
+                if l is primary:
+                    flow.append(f'<div class="line header" style="font-size:{rule["header_font_ratio"] * rule["font_px"]:.2f}px" '
+                                f'{line_meta(l, lines.index(l))}>{html.escape(l["text"])}</div>')
+                    flow_lines += 1
+                    flow_chars += len(l["text"])
+            continue
+        if bt == "code":
+            for l in bl:
+                flow.append(f'<div class="line meta-line" {line_meta(l, lines.index(l))}>{html.escape(l["text"])}</div>')
+                flow_lines += 1
+                flow_chars += len(l["text"])
+            continue
+        if bt == "image":
+            if cls == "cover" and bl:
+                # 封面「摘 / 译」为同一视觉行的两个大字，按行合并居中展示
+                grouped: list[list[dict]] = []
+                for l in bl:
+                    yc = (l["bbox"][1] + l["bbox"][3]) / 2
+                    if grouped and abs(yc - (grouped[-1][0]["bbox"][1] + grouped[-1][0]["bbox"][3]) / 2) <= 0.6 * cw_raw:
+                        grouped[-1].append(l)
+                    else:
+                        grouped.append([l])
+                for g in grouped:
+                    g = sort_reading(g, 0.6 * cw_raw)
+                    meta = merged_line_meta([(l, lines.index(l)) for l in g])
+                    flow.append(f'<div class="line cover-line" {meta}>{html.escape("  ".join(l["text"] for l in g))}</div>')
+                    flow_lines += len(g)
+                    flow_chars += sum(len(l["text"]) for l in g)
+            else:
+                for l in bl:
+                    flow.append(f'<div class="line image-line" {line_meta(l, lines.index(l))}>{html.escape(l["text"])}</div>')
+                    flow_lines += 1
+                    flow_chars += len(l["text"])
+            continue
+        if bt in {"doc_title", "paragraph_title"}:
+            rows = title_rows.get((bt, b.get("index")), [])
+            emitted = {id(l) for r in rows for l in r["group"]}
+            for l in bl:
+                if id(l) in emitted or re.search(r"[\u4e00-\u9fff]", l["text"]):
+                    continue
+                # 纯数字/符号的标题块是扫描头噪点，留作锚点（仍计入守恒）
+                anchor_chars += len(l["text"])
+                anchors.append(
+                    f'<div class="anchor" {line_meta(l, lines.index(l))} '
+                    f'style="left:{l["bbox"][0]/W*100:.2f}%;top:{l["bbox"][1]*SCALE/rule["paper_height_px"]*100:.2f}%">'
+                    f'{html.escape(l["text"][:18])}</div>'
+                )
+            for r in rows:
+                g = r["group"]
+                meta = (line_meta(g[0], lines.index(g[0])) if len(g) == 1
+                        else merged_line_meta([(l, lines.index(l)) for l in g]))
+                level = r["level"]
+                if level == "main":
+                    tcls = "title lv1" + (" title-last" if r is rows[-1] else "")
+                    flow.append(f'<div class="line {tcls}" {meta}>{html.escape(r["text"])}</div>')
+                elif level == "subtitle":
+                    flow.append(f'<div class="line title-sub" {meta} style="--lfs:{body_fs:.3f}px">'
+                                f'{html.escape(r["text"])}</div>')
+                else:
+                    # 文中标题：与同页正文完全同字号、仅加粗居中；
+                    # 短标题按全书标定的最小占宽均匀拉开字距（格宽 px 固定，字形随 --gs）
+                    txt = r["text"]
+                    per_px = max(1.0, rule["paragraph_title_min_width_em"] / max(1, len(txt))) * body_fs
+                    cells = "".join(
+                        f'<span style="width:{per_px:.4f}px;flex:0 0 {per_px:.4f}px">{html.escape(ch)}</span>'
+                        for ch in txt
+                    )
+                    pcls = "ptsec" if level == "section" else "ptcompact"
+                    flow.append(f'<div class="line cells ptitle {pcls}" {meta} '
+                                f'style="--lfs:{body_fs:.3f}px">{cells}</div>')
+                titles += 1
+                flow_lines += len(g)
+                flow_chars += sum(len(l["text"]) for l in g)
+            continue
+        if bt != "text":
+            continue
+        # 正文块：字号按页级档位固定，小字按块级语义/几何统一判定（绝不逐行、绝不分半）
+        is_note = is_small_block(bl)
+        last_idx = bl[-1] if bl else None
+        if cls == "back-matter":
+            for l in bl:
+                flow.append(f'<div class="line bm-line" {line_meta(l, lines.index(l))} '
+                            f'style="font-size:{rule["back_font_ratio"] * rule["font_px"]:.2f}px">'
+                            f'{html.escape(l["text"])}</div>')
+                flow_lines += 1
+                flow_chars += len(l["text"])
+            continue
+        # 同一视觉行的横排碎片合并（如 p4 作者署名「闪　熙」），不竖排
+        by_row: list[list[dict]] = []
+        for l in bl:
+            yc = (l["bbox"][1] + l["bbox"][3]) / 2
+            if by_row and abs(yc - (by_row[-1][0]["bbox"][1] + by_row[-1][0]["bbox"][3]) / 2) <= 0.6 * cw_raw:
+                by_row[-1].append(l)
+            else:
+                by_row.append([l])
+        for seq in by_row:
+            seq = sort_reading(seq, 0.6 * cw_raw)
+            if len(seq) > 1:
+                meta = merged_line_meta([(l, lines.index(l)) for l in seq])
+                joined = "\u3000".join(l["text"] for l in seq)
+                fs = small_fs if is_note else body_fs
+                flow.append(f'<div class="line byline" {meta} style="--lfs:{fs:.3f}px">'
+                            f'{html.escape(joined)}</div>')
+                flow_lines += len(seq)
+                flow_chars += sum(len(l["text"]) for l in seq)
+                continue
+            l = seq[0]
+            c = []
+            if is_note:
+                c.append("note")
+                notes += 1
+            else:
+                if l is bl[0] and 1.2 * cw_raw <= l["bbox"][0] - base_x <= 3.0 * cw_raw:
+                    c.append("para-start")
+                    para_starts += 1
+                if l is not last_idx:
+                    c.append("justify")
+            if is_note:
+                tgt = small_tgt - rule["note_indent_em"]
+                flow.append(emit_cells(l, ["note"], small_fs, tgt, fill=False,
+                                       pad_em=rule["note_indent_em"]))
+            else:
+                tgt = target_em - (2.0 if "para-start" in c else 0.0)
+                ws = cell_widths(l["text"], tgt, fill="justify" in c)
+                if "justify" in c:
+                    max_width_err = max(max_width_err, abs(sum(ws) - tgt))
+                else:
+                    max_tail_overflow = max(max_tail_overflow, sum(ws) - tgt)
+                flow.append(emit_cells(l, c, body_fs, tgt, fill="justify" in c,
+                                       pad_em=2.0 if "para-start" in c else 0.0))
+            flow_lines += 1
+            flow_chars += len(l["text"])
+
+    # 未进入正文流的行：seal 通道、未归属行、footer/equation 块行、header 非主行 → 原位置锚点
+    used = set(pn_ids)
+    for cap_l in table_cap.values():
+        for l in cap_l:
+            used.add(id(l))
+    rendered_buckets = {"page_number", "table", "page_footnote", "index", "header", "code", "image",
+                        "doc_title", "paragraph_title", "text"}
+    for b in blocks:
+        if b["type"] == "header":
+            cjk = [l for l in block_lines.get((b["type"], b.get("index")), [])
+                   if re.search(r"[\u4e00-\u9fff]", l["text"])]
+            primary = max(cjk, key=lambda x: sum(1 for c in x["text"] if "\u4e00" <= c <= "\u9fff")) if cjk else None
+            if primary:
+                used.add(id(primary))
+    for l in ch_lines:
+        if l["block_type"] in rendered_buckets and l["block_type"] != "header":
+            used.add(id(l))
+    for j, l in enumerate(lines):
+        if id(l) in used:
+            continue
+        anchor_chars += len(l["text"])
+        anchors.append(
+            f'<div class="anchor" {line_meta(l, j)} style="left:{l["bbox"][0]/W*100:.2f}%;'
+            f'top:{l["bbox"][1]*SCALE/rule["paper_height_px"]*100:.2f}%">{html.escape(l["text"][:18])}</div>'
+        )
+
+    # 页码固定位：按 PDF 页序奇偶交替（由原生页码行投票标定，全书统一）
+    if cls in {"body", "toc"}:
+        left = rule["pageno_even_pdf_left"] if p["page"] % 2 == 0 else rule["pageno_odd_pdf_left"]
+        side = "left" if left else "right"
+        # 页码直接挂在 .paper 下，top 相对纸顶统一，不随大标题页的版心下沉而漂移
+        pn_html = (f'<div class="pageno {side}" data-label="{html.escape(pageno_label)}" '
+                   f'data-inferred="{1 if pageno_inferred else 0}">{html.escape(pageno_label)}</div>')
+    else:
+        pn_html = ""
+
+    frame_cls = f"frame cls-{cls}"
+    fn_html = f'<div class="fn-zone">{"".join(footnotes)}</div>' if footnotes else ""
+    body = f'<div class="{frame_cls}">{"".join(flow)}{fn_html}</div>{pn_html}{"".join(anchors)}'
+
+    # 正向占位校验：按全书统一规则累算内容高度，与原书页码顶比较
+    pred_h, ptitles = 0.0, 0
+    body_lens: list[int] = []
+    for frag in flow:
+        if 'class="line title-sub' in frag:
+            pred_h += body_lh
+        elif 'class="line cells' in frag:
+            head = frag.split('class="line cells ', 1)[1][:40]
+            if "ptitle" in head:
+                pred_h += body_lh + (2.0 * rule["paragraph_title_blank_px"] if "ptsec" in head else 0.0)
+                ptitles += 1
+            else:
+                pred_h += note_lh if "note" in head else body_lh
+                m = re.search(r'data-chars="(\d+)"', frag)
+                if m and "note" not in head:
+                    body_lens.append(int(m.group(1)))
+        elif 'class="line title' in frag:
+            pred_h += 1.25 * rule["title_font_px"]
+            if "title-last" in frag:
+                pred_h += rule["title_gap_bottom_px"]
+        elif 'class="line toc-line' in frag:
+            pred_h += rule["toc_line_height_px"]
+        elif 'class="line byline' in frag:
+            pred_h += 1.9 * body_fs
+        elif 'class="line header' in frag:
+            pred_h += 1.8 * rule["header_font_ratio"] * rule["normal_font_px"]
+        elif 'class="native-table' in frag:
+            pred_h += frag.count("<tr") * (rule["table_font_px"] * 1.35) + 12.0
+        elif 'class="line cover-line' in frag:
+            pred_h += 3.4 * rule["normal_font_px"]
+        elif 'class="line image-line' in frag:
+            pred_h += 2.0 * rule["normal_font_px"]
+        elif 'class="line meta-line' in frag:
+            pred_h += 1.5 * 0.78 * rule["normal_font_px"]
+        elif 'class="line bm-line' in frag:
+            pred_h += 1.45 * rule["back_font_ratio"] * rule["normal_font_px"]
+        elif 'class="pageno' in frag:
+            pass
+    if footnotes:
+        pred_h += len(footnotes) * small_lh + 8.0
+    pred_h = round(pred_h, 2)
+    natural_end = bool(body_lens and body_lens[-1] < 0.65 * target_em)
+    short_line_ratio = round(sum(1 for n in body_lens if n < 6) / len(body_lens), 3) if body_lens else 0.0
+
+    stat = {
+        "page": p["page"], "class": cls,
+        "has_doc_title": has_doc_title, "top_px": top_px, "ptitles": ptitles,
+        "pn_label_recovered": bool(pn_seen and any(l["block_type"] != "page_number" for l in pn_seen)),
+        "ocr_lines": len(lines), "ocr_chars": sum(len(l["text"]) for l in lines),
+        "flow_lines": flow_lines, "table_lines": table_lines, "pageno_lines": pageno_lines,
+        "anchor_lines": len(anchors),
+        "restored_lines": flow_lines + table_lines + pageno_lines + len(anchors),
+        "restored_chars": flow_chars + table_chars + pageno_chars + anchor_chars,
+        "table_blocks": len(table_blocks), "table_html_chars": table_html_chars,
+        "footnote_lines": len(footnotes), "para_starts": para_starts,
+        "titles": titles, "notes": notes, "page_label": pageno_label,
+        "pageno_inferred": pageno_inferred,
+        "max_line_width_err_em": round(max_width_err, 4),
+        "max_tail_overflow_em": round(max_tail_overflow, 4),
+        "native_blocks": len(p["blocks"]),
+        "block_reconciled": [l["text"] for l in reconciled_lines(p)],
+        "body_font_px": body_fs, "page_cw_ratio": round(page_ratio, 3),
+        "tier": tier, "line_height_px": body_lh,
+        "pred_height_px": pred_h, "fill_ratio": round(pred_h / content_px, 3) if content_px else 0.0,
+        "gap_to_pageno_px": round(rule["pageno_top_px"] - (top_px + pred_h), 1),
+        "natural_end": natural_end, "short_line_ratio": short_line_ratio,
+        "ch_ocr_sec": p["ch_ocr_sec"], "seal_ocr_sec": p["seal_ocr_sec"],
+    }
+    return body, stat
+
+
+def main() -> None:
+    FULL = json.loads(DATA.read_text(encoding="utf-8"))
+    PAGES = reconcile_block_lines(FULL["pages"])
+    rule = inverse_calibrate(PAGES)
+    GS = float(rule.get("glyph_scale", 1.0))
+
+    # 页码推算：正文页 pdf4..166 → 印刷 1..163（偏移 3）；目录 pdf2..3 → 1..2（偏移 1）
+    # 由已识别页码与页序的中位偏移一次标定，不硬编码具体页号
+    offsets = collections.Counter()
+    for p in PAGES:
+        if page_class(p) not in {"body", "toc"}:
+            continue
+        pn = [l["text"] for l in p["lines"] if l["channel"] == "ch" and is_page_number_line(p, l, rule)]
+        _, num = normalize_page_no(" ".join(pn))
+        if num:
+            offsets[p["page"] - int(num)] += 1
+    pno_offset = offsets.most_common(1)[0][0]
+
+    def page_style(tier: str, has_doc_title: bool) -> str:
+        lh = rule["dense_line_height_px"] if tier == "dense" else rule["normal_line_height_px"]
+        top = rule["title_top_px"] if has_doc_title else rule["frame_top_px"]
+        return (
+            f'width:{rule["paper_width_px"]}px;min-height:{rule["paper_height_px"]}px;'
+            f'--fs:{rule["normal_font_px"]}px;--lh:{lh}px;'
+            f'--nlh:{rule["small_line_height_px"]}px;--ntlh:{rule["note_line_height_px"]}px;'
+            f'--pl:{rule["frame_left_px"]}px;--pr:{rule["frame_right_px"]}px;'
+            f'--pt:{top}px;--pb:{rule["frame_bottom_px"]}px;'
+            f'--ind:{rule["indent_px"]}px;--pg:{rule["para_gap_px"]}px;'
+            f'--tt:{rule["title_gap_top_px"]}px;--tb:{rule["title_gap_bottom_px"]}px;'
+            f'--ttop:{rule["title_top_px"]}px;--ptblank:{rule["paragraph_title_blank_px"]}px;'
+            f'--pn:{rule["pageno_bottom_px"]}px;--pntf:{rule["pageno_top_px"]}px;'
+            f'--tfs:{rule["title_font_px"]}px;'
+            f'--nfs:{rule["small_font_px"]}px;--nind:{rule["note_indent_em"]}em;'
+            f'--ffs:{rule["small_font_px"]}px;--fg:{rule["footnote_gap_px"]}px;'
+            f'--tbf:{rule["table_font_px"]}px;--tlh:{rule["toc_line_height_px"]}px'
+        )
+
+    html_only = "--html-only" in sys.argv  # 仅重渲染 HTML/JSON，跳过已有扫描缩略图与高清图
+    pages_html, stats = [], []
+    for i, p in enumerate(PAGES):
+        dst = IMG_DIR / Path(p["scan"]).name
+        hi = HI_DIR / dst.name
+        sw, sh = p["width"] * SCALE, p["height"] * SCALE
+        if not html_only:
+            with Image.open(LAB / p["scan"]) as im:
+                # 严格按原生宽高比等比缩放：sw = W*SCALE, sh = H*SCALE（不再用首页高度二次乘算）
+                im.resize((round(sw), round(sh)), Image.Resampling.LANCZOS).save(dst, quality=84, optimize=True)
+                hi_scale = HI_WIDTH / p["width"]
+                im.resize((HI_WIDTH, round(p["height"] * hi_scale)),
+                          Image.Resampling.LANCZOS).save(hi, quality=82, optimize=True)
+        inferred = f"·{p['page'] - pno_offset}·" if page_class(p, rule) == "body" else None
+        body, stat = render_page(p, rule, inferred)
+        stat.update({"idx": i, "img": f"full_book_img/{dst.name}",
+                     "hi": f"full_book_hi/{dst.name}",
+                     "width": p["width"], "height": p["height"],
+                     "view_w": round(sw, 2), "view_h": round(sh, 2)})
+        stats.append(stat)
+        pages_html.append(
+            f'<section class="pg" data-i="{i}" id="sec{i}">'
+            f'<div class="panel"><div class="ph"><span>原扫描件 · PDF 第 {p["page"]} 页'
+            f'<span class="hint dim">{p["width"]}×{p["height"]} · {SCALE*100:.1f}%</span></span>'
+            f'<span class="pacts"><button class="mini" data-zoom-scan="{i}" title="打开原件高清放大视图">放大原件</button></span></div>'
+            f'<div class="scanwrap" data-open-hi="{i}" title="双击放大原件">'
+            f'<img class="scan" loading="lazy" id="scan{i}" '
+            f'src="full_book_img/{dst.name}" style="width:{sw:.2f}px;height:{sh:.2f}px" alt="原扫描页 PDF 第 {p["page"]} 页">'
+            f'<svg class="hl" id="hl{i}" viewBox="0 0 {p["width"]} {p["height"]}" '
+            f'style="width:{sw:.2f}px;height:{sh:.2f}px"><g id="hlg{i}"></g></svg></div>'
+            f'<div class="ph footph"><span>等比缩放 · 红色框为行级原字框溯源</span>'
+            f'<span class="hint">点击右侧行/锚点高亮</span></div></div>'
+            f'<div class="panel"><div class="ph"><span>原书规则 1:1 确定性还原 · PDF 第 {p["page"]} 页 '
+            f'<span class="tag">{stat["class"]}</span></span>'
+            f'<span class="hint fhint"></span></div>'
+            f'<div class="paper" style="{page_style(stat["tier"], stat["has_doc_title"])}">{body}</div>'
+            f'<div class="ph footph"><span>逆向标定原书规则 · 档位 {stat["tier"]} · 行距 {stat["line_height_px"]}px · '
+            f'{"文章起始页（大标题下沉）" if stat["has_doc_title"] else ("文中标题分级排布" if stat["ptitles"] else "正文贴底")} · '
+            f'填充 {stat["fill_ratio"]*100:.0f}%</span>'
+            f'<span class="hint">点击任一行高亮原字框</span></div></div></section>'
+        )
+
+    totals = {
+        "books": 1, "pages": len(stats),
+        "ocr_lines": sum(s["ocr_lines"] for s in stats),
+        "ocr_chars": sum(s["ocr_chars"] for s in stats),
+        "flow_lines": sum(s["flow_lines"] for s in stats),
+        "table_lines": sum(s["table_lines"] for s in stats),
+        "table_blocks": sum(s["table_blocks"] for s in stats),
+        "pageno_lines": sum(s["pageno_lines"] for s in stats),
+        "anchor_lines": sum(s["anchor_lines"] for s in stats),
+        "inferred_pageno": sum(1 for s in stats if s["pageno_inferred"]),
+        "block_reconciled_lines": sum(len(reconciled_lines(p)) for p in PAGES),
+        "block_reconciled_pages": [p["page"] for p in PAGES if reconciled_lines(p)],
+        "mismatch": sum(1 for s in stats if s["ocr_lines"] != s["restored_lines"]
+                        or s["ocr_chars"] != s["restored_chars"]),
+    }
+    audit = audit_layout(PAGES, rule, stats)
+    doc = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>摘译 1975第1期 · 全册页级 1:1 对照工作台</title>
+<style>
+@font-face{{font-family:FandolSongBold;src:url("_fonts/FandolSong-Bold.otf") format("opentype")}}
+@font-face{{font-family:FandolSongReg;src:url("_fonts/FandolSong-Regular.otf") format("opentype")}}
+@font-face{{font-family:LXGWNeoZhiSong;src:url("_fonts/LXGWNeoZhiSong.woff2") format("woff2")}}
+@font-face{{font-family:LXGWWenKaiGB;src:url("_fonts/LXGWWenKaiGB-Medium.woff2") format("woff2")}}
+@font-face{{font-family:'Noto Serif SC';src:url("_fonts/NotoSerifSC-VF.woff2") format("woff2");font-weight:100 900}}
+*{{box-sizing:border-box}}
+:root{{--z:1;--gs:{rule.get("glyph_scale", 1.0)};--ff:LXGWNeoZhiSong,serif;--fw:900;--stroke:0px}}
+body{{margin:0;background:#e9eef5;color:#111827;font-family:"Microsoft YaHei",system-ui,sans-serif}}
+header{{background:#fff;border-bottom:1px solid #cbd5e1;padding:9px 18px 8px;position:sticky;top:0;z-index:20;
+ box-shadow:0 2px 8px rgba(15,23,42,.06)}}
+.htop{{display:flex;justify-content:space-between;align-items:baseline;gap:14px}}
+h1{{font-size:15px;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.sub{{font-size:11px;color:#64748b;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.bar{{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:7px}}
+button,select,input{{font:12px/1.4 "Microsoft YaHei",sans-serif;color:#0f172a;border:1px solid #cbd5e1;
+ border-radius:6px;padding:4px 8px;background:#fff;cursor:pointer}}
+button:hover,select:hover{{border-color:#93c5fd;background:#f8fafc}}
+button.on{{background:#1d4ed8;color:#fff;border-color:#1d4ed8}}
+button:disabled{{opacity:.4;cursor:not-allowed}}
+#jump{{width:62px;text-align:center}}
+#slider{{flex:1;min-width:100px;max-width:240px;accent-color:#1d4ed8}}
+.sep{{width:1px;height:18px;background:#e2e8f0;margin:0 2px}}
+.lbl{{font-size:11px;color:#64748b}}
+.metrics{{margin-top:7px;display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:#475569;
+ background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:5px 9px}}
+.metrics b{{font-weight:600;color:#0f172a}} .ok{{color:#15803d;font-weight:600}} .warn{{color:#b45309;font-weight:600}}
+.chip{{background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:1px 6px}}
+#drawer{{display:none;position:absolute;left:18px;right:18px;top:100%;background:#fff;border:1px solid #cbd5e1;
+ border-radius:0 0 9px 9px;box-shadow:0 10px 24px rgba(15,23,42,.14);padding:10px 12px;max-height:62vh;
+ overflow:auto;z-index:19}}
+#drawer.open{{display:block}}
+.idxgrid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(48px,1fr));gap:4px;margin-top:8px}}
+.idx{{border:1px solid #e2e8f0;background:#fff;border-radius:4px;padding:3px 0;text-align:center;font-size:11px;cursor:pointer}}
+.idx.cover{{background:#fef3c7;border-color:#fde68a}} .idx.toc{{background:#e0e7ff;border-color:#c7d2fe}}
+.idx.metadata{{background:#f1f5f9}} .idx.back-matter{{background:#f3e8ff}}
+.idx.anom{{border-color:#dc2626;box-shadow:inset 0 0 0 1px #fca5a5}}
+.idx.on{{background:#1d4ed8!important;color:#fff!important;border-color:#1d4ed8!important}}
+.legend{{font-size:11px;color:#64748b;display:flex;gap:10px;flex-wrap:wrap}}
+.main{{width:100%;padding:14px 18px 40px;overflow-x:auto}}
+.pg{{display:none;grid-template-columns:auto auto;gap:16px;align-items:start;justify-content:center;zoom:var(--z)}}
+.pg.show{{display:grid}}
+body[data-view="scan"] .pg{{grid-template-columns:auto}}
+body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.panel:nth-child(1){{display:none}}
+.panel{{background:#fff;border:1px solid #cbd5e1;border-radius:9px;padding:10px 12px;box-shadow:0 1px 3px rgba(15,23,42,.04)}}
+.ph{{font-size:12px;color:#334155;display:flex;justify-content:space-between;gap:10px;align-items:center;min-height:24px}}
+.hint{{color:#94a3b8;font-size:11px}} .dim{{font-family:Consolas,monospace;margin-left:6px;color:#94a3b8;font-size:10.5px}}
+.tag{{background:#eff6ff;color:#1d4ed8;border-radius:4px;padding:1px 5px;font-size:10.5px;margin-left:5px}}
+.mini{{font-size:11px;padding:2px 7px;border-radius:4px;color:#1d4ed8;background:#eff6ff;border-color:#bfdbfe}}
+.footph{{border-top:1px solid #e2e8f0;margin-top:9px;padding-top:6px;color:#94a3b8;font-size:10.5px}}
+.scanwrap{{display:inline-block;position:relative;line-height:0;border:1px solid #d1d5db;
+ box-sizing:content-box;cursor:zoom-in;margin-top:6px}}
+.scan{{display:block}}
+.hl{{position:absolute;left:0;top:0;pointer-events:none}}
+.hl polygon{{fill:rgba(220,38,38,.20);stroke:#dc2626;stroke-width:3;vector-effect:non-scaling-stroke}}
+.paper{{box-sizing:content-box;font-family:var(--ff);font-weight:var(--fw);-webkit-text-stroke:var(--stroke);
+ font-size:var(--fs);line-height:var(--lh);background:#fff;border:1px solid #d1d5db;position:relative;overflow:hidden;margin-top:6px}}
+.frame{{position:absolute;left:var(--pl);right:var(--pr);top:var(--pt);bottom:var(--pb);
+ display:flex;flex-direction:column}}
+.line{{white-space:nowrap;color:inherit;margin:0;cursor:pointer;flex:0 0 auto}}
+.native-table{{flex:0 0 auto}}
+.line.cells{{display:flex;align-items:baseline;text-align:left;font-size:calc(var(--lfs,var(--fs)) * var(--gs))}}
+.line.cells>span{{display:inline-block;text-align:center}}
+.line:hover,.anchor:hover,.native-table:hover,.table-cap span:hover{{background:#dbeafe}}
+.line.active,.anchor.active,.native-table.active{{background:#fef08a}}
+.line.para-start{{padding-left:var(--ind);margin-top:var(--pg)}}
+.line.title{{text-align:center;font-weight:700;font-size:calc(var(--tfs) * var(--gs));line-height:calc(var(--tfs) * 1.25);margin:var(--tt) 0 0}}
+.line.title.title-last{{margin-bottom:var(--tb)}}
+.line.title + .line{{margin-top:0}}
+.line.title-sub{{text-align:center;line-height:var(--lh);margin:0;font-size:calc(var(--lfs,var(--fs)) * var(--gs))}}
+.line.ptitle{{justify-content:center;text-align:center;font-weight:700;line-height:var(--lh);margin:0}}
+.line.ptitle.ptsec{{margin:var(--ptblank) 0}}
+.line.note{{font-size:calc(var(--nfs) * var(--gs));color:#1f2937;line-height:var(--ntlh)}}
+.line.byline{{text-align:center;letter-spacing:1.4em;margin:.15em 0 .35em;font-size:calc(var(--lfs,var(--fs)) * var(--gs));line-height:calc(1.4 * var(--lfs,var(--fs)))}}
+.line.header{{text-align:center;font-weight:600;margin:0 0 .4em}}
+.line.toc-line{{line-height:var(--tlh);margin:0;white-space:nowrap}}
+.line.cover-line{{text-align:center;font-size:2.1em;font-weight:700;letter-spacing:.3em;line-height:1.6}}
+.line.image-line{{text-align:center;font-size:1.4em;font-weight:700}}
+.line.meta-line{{font-size:.78em;white-space:normal;line-height:1.5;font-family:Consolas,monospace}}
+.line.bm-line{{text-align:left;white-space:nowrap;line-height:1.4;margin:0}}
+.pageno{{position:absolute;top:var(--pntf);font-size:calc(.72em * var(--gs));line-height:1;color:#222;font-weight:var(--fw)}}
+.pageno.left{{left:0}} .pageno.right{{right:0}}
+.pageno[data-inferred="1"]::after{{content:"?";color:#94a3b8;font-size:.75em}}
+.fn-zone{{margin-top:auto;font-size:var(--ffs);line-height:var(--nlh);border-top:1px solid #94a3b8;padding-top:.25em}}
+.line.fn{{display:flex;align-items:baseline;white-space:nowrap;line-height:var(--nlh)}}
+.line.fn>span{{display:inline-block;text-align:center}}
+.native-table{{font-size:var(--tbf);line-height:1.12;margin:.18em 0;cursor:pointer}}
+.table-cap{{display:flex;justify-content:space-around;margin:0 0 .15em;font-size:1em;color:#111}}
+.table-cap span{{cursor:pointer;white-space:nowrap}}
+.native-table table{{border-collapse:collapse;width:100%;table-layout:fixed}}
+.native-table td,.native-table th{{border:.5px solid #94a3b8;padding:.02em .18em;vertical-align:middle;word-break:break-all}}
+.anchor{{position:absolute;color:#cbd5e1;font-size:8px;font-weight:400;line-height:1;cursor:pointer;display:none}}
+body.show-anchors .anchor{{display:block}}
+body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;background:#fff}}
+.cls-cover .frame,.cls-metadata .frame,.cls-back-matter .frame{{top:var(--pt)}}
+.cls-metadata .frame{{padding:2em;background:#fafafa}}
+.modal{{display:none;position:fixed;inset:0;background:rgba(15,23,42,.72);z-index:50;align-items:center;justify-content:center;padding:18px}}
+.modal.open{{display:flex}}
+.mbox{{background:#fff;border-radius:10px;max-width:96vw;max-height:94vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.35)}}
+.mhead{{padding:8px 14px;border-bottom:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:12px}}
+.mbody{{overflow:auto;max-height:82vh;background:#f1f5f9;padding:12px;text-align:center}}
+.mcanvas{{position:relative;display:inline-block;line-height:0;box-shadow:0 2px 10px rgba(0,0,0,.15)}}
+.mcanvas img{{display:block}}
+.mcanvas svg{{position:absolute;left:0;top:0;pointer-events:none}}
+.fgrid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(430px,1fr));gap:10px;padding:12px;max-width:1120px}}
+.fcard{{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;cursor:pointer}}
+.fcard:hover{{border-color:#3b82f6;background:#f8fafc}}
+.fcard.on{{border-color:#1d4ed8;box-shadow:0 0 0 2px #bfdbfe}}
+.fcard .fname{{font-size:12px;font-weight:600;color:#0f172a;display:flex;justify-content:space-between;gap:8px}}
+.fcard .fsample{{font-size:20.14px;line-height:1.6;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#111}}
+/* 全册多页缩略图总览：双版等比例并排，一眼核对全册节奏与异常 */
+.ovmodal{{display:none;position:fixed;inset:0;background:rgba(15,23,42,.82);z-index:45;align-items:stretch;justify-content:center;padding:16px}}
+.ovmodal.open{{display:flex}}
+.ovbox{{background:#fff;border-radius:10px;width:min(98vw,1760px);height:100%;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.4)}}
+.ovhead{{padding:9px 14px;border-bottom:1px solid #e2e8f0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#f8fafc}}
+.ovhead b{{font-size:13px}}
+.ovtools{{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-left:auto}}
+.ovbody{{flex:1;overflow:auto;padding:14px;background:#e2e8f0}}
+.ovgrid{{display:grid;gap:12px;justify-content:center;grid-template-columns:repeat(auto-fill,minmax(var(--cardw,360px),1fr))}}
+.ovcard{{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:7px 9px 8px;cursor:pointer;
+ box-shadow:0 1px 3px rgba(15,23,42,.06);transition:border-color .12s,box-shadow .12s}}
+.ovcard:hover{{border-color:#2563eb;box-shadow:0 3px 12px rgba(37,99,235,.22)}}
+.ovcard.on{{border-color:#1d4ed8;box-shadow:0 0 0 2px #93c5fd}}
+.ovcard.anom{{border-color:#dc2626;box-shadow:inset 0 0 0 1px #fca5a5}}
+.ovcard.hidden{{display:none}}
+.ovmeta{{display:flex;align-items:baseline;gap:6px;font-size:11px;color:#334155;margin-bottom:5px;white-space:nowrap;overflow:hidden}}
+.ovmeta .ovp{{font-weight:700;color:#0f172a;font-size:12px}}
+.ovmeta .ovtag{{background:#eff6ff;color:#1d4ed8;border-radius:3px;padding:0 4px;font-size:10px}}
+.ovmeta .ovtag.dense{{background:#ecfeff;color:#0e7490}}
+.ovmeta .ovtag.title{{background:#fff7ed;color:#c2410c}}
+.ovmeta .ovtag.other{{background:#f3e8ff;color:#7e22ce}}
+.ovmeta .ovwarn{{color:#dc2626;font-weight:600;font-size:10px}}
+.ovmeta .ovfill{{margin-left:auto;color:#64748b;font-size:10px;font-family:Consolas,monospace}}
+.ovpair{{display:flex;gap:8px;justify-content:center;align-items:flex-start}}
+.ovcol{{flex:0 0 auto}}
+.ovcap{{font-size:9.5px;color:#94a3b8;text-align:center;margin-bottom:3px}}
+.ovthumb{{position:relative;overflow:hidden;border:1px solid #d1d5db;background:#fff;line-height:0}}
+.ovthumb img{{display:block;width:100%;height:100%}}
+.ovthumb .ovclone{{position:absolute;left:0;top:0;transform-origin:top left;pointer-events:none}}
+.ovnote{{display:flex;gap:4px;flex-wrap:wrap;margin-top:5px;font-size:9.5px;color:#64748b;min-height:13px}}
+.ovnote span{{background:#f1f5f9;border-radius:3px;padding:0 4px}}
+.ovnote .b{{background:#dbeafe;color:#1d4ed8}}
+.ovnote .w{{background:#fee2e2;color:#b91c1c}}
+#toast{{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;
+ padding:7px 14px;border-radius:6px;font-size:12px;display:none;z-index:60}}
+</style></head><body data-view="both">
+<header><div class="htop"><div style="min-width:0"><h1>摘译·外国哲学历史经济 1975第1期（总第一期）· 全册 168 页 1:1 确定性还原对照</h1>
+<div class="sub">MinerU standard 全功能原生 middle_json（Layout/VLM/OCR/Table/MFR/seal 全开）+ 同套 PP-OCRv6 ch/seal 行级输出；扫描后零新增模型、零纠错、零剔噪；版心/字号/行距/标题/脚注/页码由全册扫描几何逆向标定一次、正向生成，排不顺的页进入 OCR 异常反查清单；扫描坐标仅用于溯源锚点。</div></div>
+<span class="lbl" id="pageInd">1 / {len(stats)}</span></div>
+<div class="bar">
+<button id="prev" title="← 或 Home 上一页">← 上一页</button><button id="next" title="→ 或 End 下一页">下一页 →</button>
+<input id="jump" type="number" min="1" max="{len(stats)}" value="1" aria-label="跳转 PDF 页码"><button id="go">跳转</button>
+<input id="slider" type="range" min="1" max="{len(stats)}" value="1" aria-label="页进度">
+<button id="idxBtn">页索引 ▾</button><button id="ovBtn" title="G 键打开全册双版缩略图总览">全册缩略图</button><span class="sep"></span>
+<select id="viewSel" aria-label="视图模式"><option value="both">并排对照</option><option value="scan">仅原件</option><option value="restore">仅还原</option></select>
+<select id="zoomSel" aria-label="缩放"><option value="auto">缩放：自适应</option><option value="70">70%</option><option value="85">85%</option><option value="100">100%</option><option value="125">125%</option><option value="150">150%</option></select>
+<button id="anchorBtn" title="A 键切换">显示噪声锚点</button><button id="copyBtn">复制本页文本</button><span class="sep"></span>
+<select id="fontSel" style="min-width:240px"></select>
+<select id="weightSel" title="字重覆盖（字体粗细档位）：随预设=用该字体自带默认字重"><option value="">随预设</option><option value="400">400 常规</option><option value="700">700 粗体</option><option value="900" selected>900 特粗</option></select>
+<button id="fontCmpBtn" title="并排比较全部书刊/阅读字体">字体总览</button>
+ <span class="sep"></span><span class="lbl" title="字形倍率：只缩放字的大小，字格宽度/行距/版心/换行/位置全部不变；标定值见反推规则，拖动可实时对照原扫描微调">字形倍率</span><input id="gsRange" type="range" min="90" max="102" step="0.1" value="{GS*100:.2f}" style="width:92px;accent-color:#1d4ed8;padding:0" aria-label="字形倍率"><span class="lbl" id="gsVal" style="min-width:46px">{GS*100:.2f}%</span>
+</div>
+<div class="metrics" id="metrics"></div>
+<div id="drawer"><div class="legend"><b>全册页索引（按 PDF 页序）</b>
+<span>封面：黄</span><span>目录：紫蓝</span><span>元数据：灰</span><span>封底/杂页：浅紫</span><span>正文：白</span><span style="color:#dc2626">红框：排版/疑似 OCR 异常</span>
+<span style="margin-left:auto">快捷键：← → 翻页 · G 全册缩略图 · A 锚点 · C 复制 · Esc 关闭弹窗/清除高亮</span></div><div class="idxgrid" id="idxgrid"></div></div>
+</header>
+<div class="main">{''.join(pages_html)}</div>
+<div class="modal" id="modal"><div class="mbox"><div class="mhead"><span id="mhead">原件高清</span>
+<button id="mclose">关闭 ×</button></div><div class="mbody"><div class="mcanvas" id="mcanvas">
+<img id="mimg" alt="原件高清"><svg id="msvg" class="hl"></svg></div></div></div></div>
+<div class="modal" id="fontModal"><div class="mbox"><div class="mhead"><span>书刊 / 阅读字体总览 · 点击任意卡片立即应用（内嵌字体跨机可用，系统字体依赖本机）</span>
+<button id="fclose">关闭 ×</button></div><div class="mbody" style="text-align:left"><div class="fgrid" id="fontCmpGrid"></div></div></div></div>
+<div class="ovmodal" id="ovModal"><div class="ovbox">
+<div class="ovhead"><b>全册多页缩略图总览 · 逐页双版等比例对照</b>
+<span class="lbl" id="ovStat"></span>
+<div class="ovtools">
+<select id="ovFilter" aria-label="筛选页面"><option value="all">全部页</option><option value="anom">异常反查页</option>
+<option value="title">文章起始大标题页</option><option value="ptitle">含文中标题页</option>
+<option value="dense">密排档页</option><option value="table">含表格页</option><option value="footnote">含脚注页</option>
+<option value="reconciled">原生块补行页</option><option value="other">非正文页</option></select>
+<select id="ovSize" aria-label="缩略图尺寸"><option value="150">小</option><option value="205" selected>中</option><option value="270">大</option></select>
+<button id="ovLocate" title="滚动到当前正在看的页">定位当前页</button>
+<button id="ovClose">关闭 ×</button></div></div>
+<div class="ovbody" id="ovBody"><div class="ovgrid" id="ovGrid"></div></div>
+</div></div>
+<div id="toast"></div>
+<script>
+const STATS={json.dumps(stats,ensure_ascii=False)};
+const RULE={json.dumps(rule,ensure_ascii=False)};
+const TOTALS={json.dumps(totals,ensure_ascii=False)};
+const ANOM=new Set({json.dumps(audit["summary"]["anomaly_pages"])});
+const FONTS={json.dumps(FONT_PRESETS,ensure_ascii=False)};
+const DEF_FK={json.dumps(DEFAULT_FONT_KEY)},DEF_FW={json.dumps(DEFAULT_FONT_WEIGHT)};
+const HI_W={HI_WIDTH};
+const $=id=>document.getElementById(id);
+let cur=0,curFont=FONTS.find(f=>f.key===DEF_FK)||FONTS[0],lastQuads=[];
+FONTS.forEach(f=>{{const o=document.createElement('option');o.value=f.key;o.textContent=f.label;$('fontSel').appendChild(o);}});
+$('fontSel').value=curFont.key;
+$('idxgrid').innerHTML=STATS.map(s=>`<button class="idx ${{s.class}}${{ANOM.has(s.page)?' anom':''}}" data-go="${{s.idx}}" title="PDF 第 ${{s.page}} 页 · ${{s.class}} · ${{s.tier}} · 填充 ${{Math.round(s.fill_ratio*100)}}% · ${{s.ocr_chars}} 字${{ANOM.has(s.page)?' · 疑似OCR/版面异常':''}}">${{s.page}}</button>`).join('');
+function fontDesc(){{const w=$('weightSel').value||curFont.weight;return curFont.short+' · '+w+'（'+curFont.src+'）';}}
+function esc(s){{return String(s).replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}})[c]);}}
+function glyphVal(){{return +(document.documentElement.style.getPropertyValue('--gs')||RULE.glyph_scale||1);}}
+function applyGlyph(){{const v=glyphVal();
+ $('gsVal').textContent=(v*100).toFixed(2)+'%';
+ document.querySelectorAll('section.pg.show .fhint').forEach(e=>{{e.textContent=fontDesc()+' · 常规 '+RULE.normal_font_px+'px/'+RULE.normal_line_height_px+'px · 密排 '+RULE.dense_font_px+'px/'+RULE.dense_line_height_px+'px · 字形 ×'+v.toFixed(3)+' · 框宽 '+RULE.frame_width_px+'px';}});
+ updateMetrics();
+}}
+function applyFont(){{
+ const w=$('weightSel').value||curFont.weight;
+ for(const el of [document.documentElement,document.body]){{
+  el.style.setProperty('--ff',curFont.family);
+  el.style.setProperty('--fw',w);
+  el.style.setProperty('--stroke',curFont.stroke);
+ }}
+ document.querySelectorAll('section.pg.show .fhint').forEach(e=>e.textContent=
+  fontDesc()+' · 常规 '+RULE.normal_font_px+'px/'+RULE.normal_line_height_px+'px · 密排 '
+  +RULE.dense_font_px+'px/'+RULE.dense_line_height_px+'px · 字形 ×'+glyphVal().toFixed(3)+' · 框宽 '+RULE.frame_width_px+'px');
+ document.querySelectorAll('#fontCmpGrid .fcard').forEach(e=>e.classList.toggle('on',e.dataset.fk===curFont.key));
+ if($('ovModal').classList.contains('open')){{
+  ovBuilt.clear();
+  $('ovGrid').querySelectorAll('.ovres').forEach(e=>{{e.innerHTML='';}});
+  ovObserve();
+ }}
+ updateMetrics();
+}}
+function openFontCmp(){{
+ const bodyLines=[...document.querySelectorAll('section.pg.show .frame .line[data-bt="text"][data-txt]')]
+  .map(e=>e.dataset.txt).filter(t=>t.length>=18).sort((a,b)=>b.length-a.length);
+ const raw=bodyLines[0]||'大学国际经济学院教授马西罗·德塞索博士说：“事情要回溯到一九七一年美元的浮动。”';
+ const sample=esc(raw.slice(0,28));
+ $('fontCmpGrid').innerHTML=FONTS.map(f=>
+  `<div class="fcard ${{f.key===curFont.key?'on':''}}" data-fk="${{f.key}}">`+
+  `<div class="fname"><span>${{esc(f.label)}}</span><span class="hint">${{f.src}}</span></div>`+
+  `<div class="fsample" style="font-family:${{esc(f.family)}};font-weight:${{f.weight}};-webkit-text-stroke:${{f.stroke}}">${{sample}}</div></div>`).join('');
+ $('fontModal').classList.add('open');
+}}
+function closeFontCmp(){{$('fontModal').classList.remove('open');}}
+function fitZoom(){{
+ const v=$('zoomSel').value;
+ const z=v==='auto'?Math.max(.45,Math.min(1,($('viewSel').value==='both'?window.innerWidth-72:window.innerWidth-40)/(RULE.paper_width_px*2+60))):(+v/100);
+ document.documentElement.style.setProperty('--z',z.toFixed(3));
+}}
+function toast(msg){{const t=$('toast');t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',1700);}}
+function quadPoints(q){{
+ const p=q.split(',').map(Number);
+ if(p.length===4) return `${{p[0]}},${{p[1]}} ${{p[2]}},${{p[1]}} ${{p[2]}},${{p[3]}} ${{p[0]}},${{p[3]}}`;
+ if(p.length>=8) return Array.from({{length:p.length/2}},(_,k)=>`${{p[2*k]}},${{p[2*k+1]}}`).join(' ');
+ return '';
+}}
+function paintQuads(g,quads){{
+ if(!g)return;
+ g.innerHTML=quads.map(q=>{{const pts=quadPoints(q);return pts?`<polygon points="${{pts}}"></polygon>`:'';}}).join('');
+}}
+function clearHL(){{
+ lastQuads=[];
+ document.querySelectorAll('.line.active,.anchor.active,.native-table.active').forEach(e=>e.classList.remove('active'));
+ const g=$('hlg'+cur); if(g)g.innerHTML='';
+ const m=$('msvg'); if(m)m.innerHTML='';
+}}
+function updateMetrics(){{
+ const s=STATS[cur];
+ $('pageInd').textContent=`第 ${{s.page}} / ${{STATS.length}} 页`;
+ const same=s.ocr_lines===s.restored_lines&&s.ocr_chars===s.restored_chars;
+ $('metrics').innerHTML=
+  `<b>PDF 第 ${{s.page}} 页 · ${{s.class}}</b>`+
+  `<span class="${{same?'ok':'warn'}}">${{same?'守恒 ✓':'守恒 ✗'}} 行 ${{s.ocr_lines}} = ${{s.flow_lines}}正文+${{s.table_lines}}表格+${{s.pageno_lines}}页码+${{s.anchor_lines}}锚点 · 字 ${{s.ocr_chars}} = ${{s.restored_chars}}</span>`+
+  `<span class="chip">原生块 ${{s.native_blocks}} · 表格块 ${{s.table_blocks}} · 脚注 ${{s.footnote_lines}} · 段首 ${{s.para_starts}} · 标题 ${{s.titles}}</span>`+
+  `<span class="chip">页码 ${{s.page_label||'—'}}${{s.pageno_inferred?'（推算）':''}}</span>`+
+  `<span class="chip">行宽误差 ≤ ${{s.max_line_width_err_em.toFixed(2)}}em · 末行溢出 ≤ ${{s.max_tail_overflow_em.toFixed(2)}}em</span>`+
+  `<span class="chip">档位 ${{s.tier}} · ${{s.body_font_px}}px / 行距 ${{s.line_height_px}}px · 填充 ${{Math.round(s.fill_ratio*100)}}% · 距页码 ${{s.gap_to_pageno_px}}px`+
+  `${{s.has_doc_title?' · 大标题顶 '+s.top_px+'px（下沉 '+RULE.title_sink_px+'px）':''}}`+
+  `${{s.ptitles?' · 文中标题×'+s.ptitles+'（同正文号加粗；小节上下空 '+RULE.paragraph_title_blank_px+'px，编号条目紧凑）':''}}`+
+  `${{s.pn_label_recovered?' · 页码标签由几何恢复':''}}</span>`+
+  `${{s.block_reconciled.length?`<span class="chip">行级 OCR 漏检 · 原生块补行 ${{s.block_reconciled.join('、')}}</span>`:''}}`+
+  `<span class="chip">${{fontDesc()}} · 字形 ×${{glyphVal().toFixed(3)}} · 天头 ${{RULE.frame_top_px}}px · 页码顶 ${{RULE.pageno_top_px}}px · 框宽 ${{RULE.frame_width_px}}px</span>`+
+  (ANOM.has(s.page)?`<span class="warn">⚠ 按统一规则排版异常：疑似 OCR 漏行/误切/插图页</span>`:'')+
+  `<span class="chip">全册 ${{TOTALS.pages}} 页 / ${{TOTALS.ocr_lines}} 行 / ${{TOTALS.ocr_chars}} 字 / mismatch ${{TOTALS.mismatch}}</span>`;
+}}
+function show(i,noScroll){{
+ clearHL();
+ cur=(i+STATS.length)%STATS.length;
+ document.querySelectorAll('section.pg').forEach((e,k)=>e.classList.toggle('show',k===cur));
+ document.querySelectorAll('[data-go]').forEach(e=>e.classList.toggle('on',+e.dataset.go===cur));
+ $('jump').value=STATS[cur].page; $('slider').value=STATS[cur].page;
+ $('prev').disabled=cur===0; $('next').disabled=cur===STATS.length-1;
+ applyFont();
+ try{{history.replaceState(null,'','?p='+STATS[cur].page);}}catch(e){{}}
+ if($('modal').classList.contains('open'))openHi();
+ ovMarkCurrent();
+ if(!noScroll)window.scrollTo(0,0);
+}}
+function openHi(){{
+ const s=STATS[cur],h=Math.round(s.height*HI_W/s.width);
+ $('mhead').textContent=`原件高清 · PDF 第 ${{s.page}} 页 · 原生 ${{s.width}}×${{s.height}} · 显示 ${{HI_W}}×${{h}} · 红框为溯源行`;
+ $('mimg').src=s.hi; $('mimg').style.width=HI_W+'px'; $('mimg').style.height=h+'px';
+ $('msvg').setAttribute('viewBox',`0 0 ${{s.width}} ${{s.height}}`);
+ $('msvg').style.width=HI_W+'px'; $('msvg').style.height=h+'px';
+ paintQuads($('msvg'),lastQuads);
+ $('modal').classList.add('open');
+ if(lastQuads.length){{
+  const p=lastQuads[0].split(',').map(Number);
+  const cx=(p[0]+p[2])/2/s.width*HI_W, cy=(p[1]+p[3])/2/s.height*h;
+  const b=$('modal').querySelector('.mbody');
+  b.scrollLeft=Math.max(0,cx-b.clientWidth/2); b.scrollTop=Math.max(0,cy-b.clientHeight/2);
+ }}
+}}
+function closeHi(){{$('modal').classList.remove('open');}}
+document.querySelectorAll('section.pg').forEach((sec,i)=>{{
+ sec.querySelectorAll('.line,.anchor,.native-table,.table-cap span').forEach(el=>{{
+  el.onclick=()=>{{
+   clearHL();
+   el.classList.add('active');
+   const qs=[el.dataset.quad, ...(el.dataset.extraQuads?el.dataset.extraQuads.split(';'):[]),
+             el.dataset.blockBbox].filter(Boolean);
+   lastQuads=qs;
+   paintQuads($('hlg'+i),qs);
+   if($('modal').classList.contains('open'))openHi();
+  }};
+ }});
+ sec.querySelectorAll('[data-open-hi]').forEach(el=>el.ondblclick=()=>{{show(+el.dataset.openHi,true);openHi();}});
+}});
+$('fontSel').onchange=()=>{{curFont=FONTS.find(f=>f.key===$('fontSel').value);$('weightSel').value='';applyFont();}};
+$('weightSel').onchange=applyFont;
+$('gsRange').oninput=()=>{{document.documentElement.style.setProperty('--gs',(+$('gsRange').value/100).toFixed(3));applyGlyph();}};
+$('fontCmpBtn').onclick=openFontCmp;
+$('fclose').onclick=closeFontCmp;
+$('fontModal').onclick=e=>{{if(e.target===$('fontModal'))closeFontCmp();}};
+$('fontCmpGrid').onclick=e=>{{const c=e.target.closest('.fcard');if(!c)return;
+ curFont=FONTS.find(f=>f.key===c.dataset.fk);$('fontSel').value=curFont.key;$('weightSel').value='';applyFont();closeFontCmp();}};
+$('viewSel').onchange=()=>{{document.body.dataset.view=$('viewSel').value;fitZoom();}};
+$('zoomSel').onchange=fitZoom;
+window.addEventListener('resize',fitZoom);
+$('anchorBtn').onclick=()=>{{
+ document.body.classList.toggle('show-anchors');
+ $('anchorBtn').classList.toggle('on',document.body.classList.contains('show-anchors'));
+ $('anchorBtn').textContent=document.body.classList.contains('show-anchors')?'隐藏噪声锚点':'显示噪声锚点';
+}};
+$('idxBtn').onclick=()=>{{$('drawer').classList.toggle('open');$('idxBtn').classList.toggle('on',$('drawer').classList.contains('open'));}};
+document.querySelectorAll('#idxgrid .idx').forEach(b=>b.onclick=()=>{{show(+b.dataset.go);$('drawer').classList.remove('open');$('idxBtn').classList.remove('on');}});
+$('prev').onclick=()=>show(cur-1); $('next').onclick=()=>show(cur+1);
+$('go').onclick=()=>{{const v=+$('jump').value;if(v>=1&&v<=STATS.length)show(v-1);}};
+$('jump').onkeydown=e=>{{if(e.key==='Enter')$('go').click();}};
+$('slider').oninput=()=>show(+$('slider').value-1);
+$('copyBtn').onclick=()=>{{
+ const txt=[];
+ document.querySelectorAll('section.pg.show .frame .line,section.pg.show .frame .native-table').forEach(e=>{{
+  if(e.dataset.txt!==undefined)txt.push(e.dataset.txt);
+ }});
+ const pn=document.querySelector('section.pg.show .pageno');
+ if(pn&&pn.dataset.label)txt.push(pn.dataset.label);
+ const s=txt.join('\\n');
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(s).then(()=>toast('已复制本页文本 '+s.length+' 字'));
+ else{{const t=document.createElement('textarea');t.value=s;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();toast('已复制本页文本 '+s.length+' 字');}}
+}};
+document.querySelectorAll('[data-zoom-scan]').forEach(b=>b.onclick=()=>{{show(+b.dataset.zoomScan,true);openHi();}});
+$('mclose').onclick=closeHi;
+$('modal').onclick=e=>{{if(e.target===$('modal'))closeHi();}};
+document.addEventListener('keydown',e=>{{
+ if(e.key==='Escape'){{closeOv();closeHi();closeFontCmp();clearHL();$('drawer').classList.remove('open');return;}}
+ if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName))return;
+ if(e.key==='ArrowLeft'||e.key==='Home'){{e.preventDefault();show(e.key==='Home'?0:cur-1);}}
+ if(e.key==='ArrowRight'||e.key==='End'){{e.preventDefault();show(e.key==='End'?STATS.length-1:cur+1);}}
+ if(e.key==='a'||e.key==='A')$('anchorBtn').click();
+ if(e.key==='c'||e.key==='C')$('copyBtn').click();
+ if(e.key==='g'||e.key==='G')openOv();
+}});
+const OV_W=RULE.paper_width_px, OV_H=RULE.paper_height_px;
+let ovSize=205, ovObserver=null;
+const ovBuilt=new Set();
+function ovFilterMatch(s){{
+ const f=$('ovFilter').value;
+ if(f==='all')return true;
+ if(f==='anom')return ANOM.has(s.page);
+ if(f==='title')return s.class==='body'&&s.has_doc_title;
+ if(f==='ptitle')return s.class==='body'&&s.ptitles>0;
+ if(f==='dense')return s.class==='body'&&s.tier==='dense';
+ if(f==='table')return s.table_blocks>0;
+ if(f==='footnote')return s.footnote_lines>0;
+ if(f==='reconciled')return s.block_reconciled.length>0;
+ if(f==='other')return s.class!=='body';
+ return true;
+}}
+function buildOvCards(){{
+ $('ovGrid').innerHTML=STATS.map((s,i)=>{{
+  const tags=[];
+  if(s.class!=='body')tags.push(`<span class="ovtag other">${{esc(s.class)}}</span>`);
+  if(s.tier==='dense')tags.push('<span class="ovtag dense">密排</span>');
+  if(s.class==='body'&&s.has_doc_title)tags.push('<span class="ovtag title">大标题</span>');
+  const notes=[];
+  if(s.ptitles)notes.push(`<span>文中标题×${{s.ptitles}}</span>`);
+  if(s.table_blocks)notes.push(`<span>表格×${{s.table_blocks}}</span>`);
+  if(s.footnote_lines)notes.push(`<span>脚注×${{s.footnote_lines}}</span>`);
+  if(s.block_reconciled.length)notes.push(`<span class="b">块补行 ${{esc(s.block_reconciled.join('、'))}}</span>`);
+  if(ANOM.has(s.page))notes.push('<span class="w">⚠ 异常反查</span>');
+  return `<div class="ovcard ${{ANOM.has(s.page)?'anom':''}} ${{i===cur?'on':''}}" data-i="${{i}}" data-p="${{s.page}}">`+
+   `<div class="ovmeta"><span class="ovp">${{s.page}}</span><span>${{s.page_label||'—'}}</span>`+
+   tags.join('')+(ANOM.has(s.page)?'<span class="ovwarn">⚠</span>':'')+
+   `<span class="ovfill">${{s.body_font_px}}/${{s.line_height_px}}px · ${{Math.round(s.fill_ratio*100)}}%</span></div>`+
+   `<div class="ovpair">`+
+   `<div class="ovcol"><div class="ovcap">原扫描</div><div class="ovthumb ovscan" data-s="${{esc(s.img)}}"></div></div>`+
+   `<div class="ovcol"><div class="ovcap">规则还原</div><div class="ovthumb ovres" data-i="${{i}}"></div></div>`+
+   `</div><div class="ovnote">${{notes.join('')}}</div></div>`;
+ }}).join('');
+ ovApplySize();
+ ovApplyFilter();
+}}
+function ovThumbSize(){{const k=ovSize/OV_W;return {{w:Math.round(OV_W*k),h:Math.round(OV_H*k),k}};}}
+function ovApplySize(){{
+ const {{w,h}}=ovThumbSize();
+ $('ovGrid').style.setProperty('--cardw',(w*2+44)+'px');
+ $('ovGrid').querySelectorAll('.ovthumb').forEach(e=>{{e.style.width=w+'px';e.style.height=h+'px';}});
+ ovBuilt.clear();
+ $('ovGrid').querySelectorAll('.ovres').forEach(e=>{{e.innerHTML='';}});
+ ovObserve();
+}}
+function ovFill(el){{
+ const {{k}}=ovThumbSize();
+ if(el.classList.contains('ovscan')){{
+  if(el.dataset.filled)return;
+  const img=document.createElement('img');
+  img.src=el.dataset.s; img.loading='lazy'; img.alt='';
+  el.appendChild(img); el.dataset.filled='1';
+ }}else{{
+  const i=+el.dataset.i;
+  if(ovBuilt.has(i))return;
+  const src=document.querySelector(`section.pg[data-i="${{i}}"] .paper`);
+  if(!src)return;
+  const clone=src.cloneNode(true);
+  clone.removeAttribute('id');
+  clone.classList.add('ovclone');
+  clone.style.width=OV_W+'px'; clone.style.height=OV_H+'px';
+  clone.style.transform=`scale(${{k.toFixed(4)}})`;
+  clone.style.margin='0';
+  el.innerHTML=''; el.appendChild(clone);
+  ovBuilt.add(i);
+ }}
+}}
+function ovObserve(){{
+ if(ovObserver)ovObserver.disconnect();
+ ovObserver=new IntersectionObserver(es=>{{
+  for(const e of es)if(e.isIntersecting)ovFill(e.target);
+ }},{{root:$('ovBody'),rootMargin:'450px 0px'}});
+ $('ovGrid').querySelectorAll('.ovthumb').forEach(e=>ovObserver.observe(e));
+}}
+function ovApplyFilter(){{
+ let shown=0;
+ $('ovGrid').querySelectorAll('.ovcard').forEach(c=>{{
+  const ok=ovFilterMatch(STATS[+c.dataset.i]);
+  c.classList.toggle('hidden',!ok);
+  if(ok)shown++;
+ }});
+ $('ovStat').textContent=`显示 ${{shown}} / ${{STATS.length}} 页 · 异常反查 ${{ANOM.size}} · 块补行 ${{TOTALS.block_reconciled_lines}} · 点击卡片直达该页`;
+ ovObserve();
+}}
+function ovMarkCurrent(){{
+ $('ovGrid').querySelectorAll('.ovcard').forEach(c=>c.classList.toggle('on',+c.dataset.i===cur));
+}}
+function openOv(){{
+ $('ovModal').classList.add('open');
+ if(!$('ovGrid').children.length)buildOvCards();
+ else{{ovApplySize();ovApplyFilter();}}
+ ovMarkCurrent();
+ setTimeout(()=>{{
+  const c=$('ovGrid').querySelector('.ovcard.on:not(.hidden)')||$('ovGrid').querySelector('.ovcard:not(.hidden)');
+  if(c)c.scrollIntoView({{block:'center'}});
+ }},30);
+}}
+function closeOv(){{$('ovModal').classList.remove('open');}}
+$('ovBtn').onclick=openOv;
+$('ovClose').onclick=closeOv;
+$('ovModal').onclick=e=>{{if(e.target===$('ovModal'))closeOv();}};
+$('ovFilter').onchange=ovApplyFilter;
+$('ovSize').onchange=()=>{{ovSize=+$('ovSize').value;ovApplySize();}};
+$('ovLocate').onclick=()=>{{
+ const c=$('ovGrid').querySelector('.ovcard.on:not(.hidden)');
+ if(c)c.scrollIntoView({{block:'center',behavior:'smooth'}});
+ else toast('当前页不在筛选结果中');
+}};
+$('ovGrid').onclick=e=>{{
+ const c=e.target.closest('.ovcard');if(!c)return;
+ show(+c.dataset.i);closeOv();
+}};
+fitZoom();applyFont();
+const q=new URLSearchParams(location.search).get('p');
+show(q?Math.max(0,Math.min(STATS.length-1,+q-1)):0,true);
+</script></body></html>"""
+    OUT_HTML.write_text(doc, encoding="utf-8")
+    OUT_CHECK.write_text(json.dumps({"rule": rule, "totals": totals,
+                                     "pdf": FULL["pdf"], "sha256": FULL["sha256"],
+                                     "pages": stats}, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_INVERSE.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("RULE", json.dumps({k: rule[k] for k in
+                              ["normal_cw_scan_px", "normal_chars_per_line", "normal_font_px", "normal_line_height_px",
+                               "dense_cw_scan_px", "dense_chars_per_line", "dense_font_px", "dense_line_height_px",
+                               "small_font_px", "small_line_height_px",
+                               "safe_content_px", "frame_width_px", "frame_left_px",
+                               "frame_top_px", "pageno_top_px", "pageno_bottom_px", "title_font_px",
+                               "title_top_px", "title_sink_px", "paragraph_title_blank_px",
+                               "paragraph_title_min_width_em",
+                               "title_gap_top_px", "title_gap_bottom_px", "footnote_font_px",
+                               "footnote_gap_px", "index_font_px", "table_font_px",
+                               "pageno_even_pdf_left", "pageno_odd_pdf_left"]}, ensure_ascii=False))
+    print("AUDIT", json.dumps(audit["summary"], ensure_ascii=False))
+    print("TOTALS", json.dumps(totals, ensure_ascii=False))
+    bad = [s["page"] for s in stats if s["ocr_lines"] != s["restored_lines"]
+           or s["ocr_chars"] != s["restored_chars"]]
+    print("CONSERVATION_MISMATCH_PAGES", bad)
+    print("SAVED", OUT_HTML)
+
+
+if __name__ == "__main__":
+    main()

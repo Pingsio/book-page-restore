@@ -1,0 +1,69 @@
+{
+  "experiment": "C_flash_all60",
+  "description": "同 60 页 flash 档全量对照，验证预分类信号一致性",
+  "runs": [
+    {
+      "id": "C_flash_hongqi",
+      "rel": "红旗/1967/1967-15.pdf",
+      "pages": "1,2,8,23,24,26",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_xuexi",
+      "rel": "学习与批判/学习与批判1974.01.pdf",
+      "pages": "1,2,3,4,19,89",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_zhaoxia",
+      "rel": "朝霞/朝霞1976.04.pdf",
+      "pages": "1,2,15,21,23,51,63,83",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_shiwange",
+      "rel": "十万个为什么/十万个为什么5化学.pdf",
+      "pages": "1,2,3,22,47,76,102,216",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_zhusuan",
+      "rel": "青年自学丛书/珠算基础知识 青年自学丛书.pdf",
+      "pages": "1,2,3,53,78,148",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_mks",
+      "rel": "原著/马克思恩格斯/马克斯恩格斯全集[第二版-1985后]/马克思恩格斯全集 第十四卷（下）.pdf",
+      "pages": "1,2,3,4,54,104",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_mulu",
+      "rel": "书目列表/马恩全集目录.pdf",
+      "pages": "1,2,3,74,357,745",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_ziran",
+      "rel": "《自然辩证法》杂志/自然辩证法杂志 1974年 第2期.pdf",
+      "pages": "1,2,3,23,25,79,91,227",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "C_flash_wenyi",
+      "rel": "书目列表/文艺评论集1974.pdf",
+      "pages": "1,2,27,105,152,168",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    }
+  ]
+}

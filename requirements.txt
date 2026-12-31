@@ -1,0 +1,9 @@
+# 扫描阶段：MinerU 4.4.6（standard 全功能：Layout / VLM / OCR det+rec / Table / MFR / seal）
+# 需按其官方文档配好 GPU 环境（实测 LMDeploy + torch cu130，RTX 4060 Ti 16GB）
+mineru==4.4.6
+
+# 抽取 / 还原 / 对照工作台 / DOM 验收脚本
+pypdfium2>=4
+Pillow>=10
+numpy>=1.26
+psutil>=5.9

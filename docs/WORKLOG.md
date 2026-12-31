@@ -1,0 +1,110 @@
+# 书籍数字化 · 实际工作初版规则 v1.0（里程碑交接入口）
+
+> 生效日期：2026-12-29。实验阶段结项，本文件及 `docs/MILESTONE_V1_RULES.md` 为**现行规则基线**。
+> 另一个 AI / 新会话：只读这两份文件即可直接继承工作区，不需要额外口头说明。后续实际册次的校验结果回写 `MILESTONE_V1_RULES.md`。
+
+## 1. 一句话目标
+
+以 MinerU 全功能扫描的**完整原生数据**为唯一输入，用**确定性程序规则**做**页级 1:1 原书还原**：一页原图对应一页处理页，行数/每行字数/内容顺序与原页一致，全书统一一套版式规则，点击还原行可高亮原扫描字框溯源。扫描之后**零新增 AI 模型、零纠错、零剔噪、零逐页自适应、零跨页合并**。
+
+## 2. 环境与硬约束（违反会直接失败或污染）
+
+| 路径 | 用途 | 规则 |
+|---|---|---|
+| `E:/F/资料库` | 源 PDF 库 | **只读**，绝不写回 |
+| `E:/F/_runtime` | Python 虚拟环境、模型、缓存 | 纯 ASCII 路径；`mineru-venv/Scripts/python.exe` |
+| `E:/F/_lab` | 唯一工作区 | 本目录内读写 |
+| `C:/Users/Administrator/WorkBuddy/...` | 对话记录 | **禁止**在 C 盘建工程文件 |
+| `_legacy` | 旧工作区规则 | 冻结，**不继承**；任务书、旧 `资料库_文本化` 规则仅供参考 |
+
+- 所有子进程统一 `python -I`（隔离模式），绕开宿主注入的 `sitecustomize`；否则 safe-delete 累计阈值会打断 lmdeploy 进程池。
+- MinerU 配置：`MINERU_CONFIG=E:/F/_lab/config/mineru.yaml`，`TMP/TEMP=E:/F/_runtime/tmp`，由 `tools/lab_common.py:setup_env()` 统一设置。
+- 所有 `_lab` 产出在实验期标注为实验阶段；自本里程碑起按 v1.0 规则进入实际工作初版，继续在实际册次校验。
+
+## 3. 现行主链路（三步，不要绕开）
+
+```bash
+# ① MinerU 全功能扫描（standard，Layout/VLM/OCR/Table/MFR/seal 全开，禁止降级）
+"E:/F/_runtime/mineru-venv/Scripts/python.exe" -I "E:/F/_lab/tools/run_exp.py" "E:/F/_lab/config/exp_g.json"
+
+# ② 抽取完整原生行级数据（middle_json 原生块标签 + 同套 PP-OCRv6 ch / PP-OCRv4 seal 行级 quad）
+"E:/F/_runtime/mineru-venv/Scripts/python.exe" -I "E:/F/_lab/tools/extract_full_ocr.py"
+
+# ③ 一次标定 + 确定性还原，生成对照页与验收 JSON
+"E:/F/_runtime/mineru-venv/Scripts/python.exe" -I "E:/F/_lab/tools/restore_from_full.py"
+```
+
+产物：
+- `runs/<run_id>/unpacked/{middle_json.json, markdown.md, structured_content.json}`
+- `exp_full_zhaiyi1975_4/full_ocr.json`（schema `mineru-ocr-full-raw-v1`）
+- `notes/full_restore_compare.html`（原扫描 vs 还原，页码切换、行点击溯源、**实时字体切换**）
+- `analysis/full_restore_check.json`（RULE + 逐页验收指标）
+
+新册次：复制/改写 `config/exp_g.json` 的 `runs[0].rel` 与 `id`，并把 `extract_full_ocr.py` 顶部的 `PDF_REL` / `RUN_ID` / `OUT` 指向新册；详见 `MILESTONE_V1_RULES.md` §7 实际工作 SOP。
+
+## 4. 现行规则要点（详见 MILESTONE_V1_RULES.md §4）
+
+- **模型边界**：`--tier standard --ocr-mode ocr --format zip`，`disable_image_analysis=false`。MinerU 自带 Layout / VLM / OCR det+rec / seal / Table / MFR 全部是扫描阶段本身，**一个不砍**。「无 AI 模型处理」只约束扫描之后不再叠加新模型。
+- **数据契约**：`middle_json` 只有块级 bbox 与段落文本，无行级断行；行级 quad/文本/置信度来自同套本地 PP-OCRv6 ch + PP-OCRv4 seal，按行中心落入块框 + IoU 回退对齐原生块。两者合并才是「完整原生数据」。
+- **扫描坐标用途**：只用于跨源对齐、行类判定与溯源锚点，**绝不作为排版位置**。
+- **版式规则**：全书一次标定（中位统计，无逐页自适应）；内容框水平居中、左右留白对称；垂直版心由天头/地脚/标题间距标定；正文逐字固定字符格 + 标点 0.5–1em 压缩保证右边缘齐整；段首缩进统一 2em，段首由「原生块首行 + 相对顶格基线约 2 字偏移」判定；页码统一 `·NN·` 并绝对定位钉在框底；未归属原生块的边缘噪声脱流、仅留淡锚点；出处/落款块按一次标定的缩进/字号比统一处理。
+- **字体**：主线 `SimSun 700`（用户按原书 2× 字形比对选定）。HTML 已内建 7 档预设 + 字重/描边覆盖 + 临时载入本地字体 + `?font=fandolbold&p=3` URL 直达；只改字形，不动版式。开源真粗书宋 `FandolSong Bold` 为墨色备选，尚未正式替换主线。
+
+## 5. 已验证基线 A（残缺样册：《摘译 外国哲学历史经济 1975 第 4 期》，仅原刊第 84–93 页 / 10 页）
+
+- 264 行 / 6399 字，**0 mismatch**；正文 247 行右边缘 DOM max **1.89px**、超 2px 行 **0**。
+- 垂直偏差中位 **5.5px 扫描坐标**（≈0.12 行）、p90 25.5px；p1 中位 -128.5px（章首页标题前留白更大，按「全书规则统一」未逐页特判，已如实记录）。
+- 标定 RULE：`font_px=20.69`、`line_height_px=32.4`、`frame_width_px=558.72`、`frame_left/right=112.68`、`frame_top=165.6`、`frame_bottom=76.68`、`indent_px=41.38`、`title_font_px=23.81`、`title_gap_top/bottom=44.64/37.44`、`note_indent_em=8.0`、`note_font_px=18.15`。
+- 固定物理尺寸 PDF（仅视觉验证用，非主线）：`notes/full_restore_v10.pdf`（SimSun 合成粗体，字色纯黑但墨量偏灰）、`notes/full_restore_v10_fandol.pdf`（FandolSong Bold 真粗书宋，墨色接近原书）；文字层 5946=5946，130×191mm，正文 9.724pt / 行距 15.227pt。
+
+## 5b. 现行完整册基线 B：《摘译 外国哲学历史经济 1975 第 1 期（总第一期）》168 页
+
+- 数据现成：`exp_overnight/O_1975_1_8dd9a93f/full_ocr.json`（p167 `[General Information]` 确认为总第一期、页数 163、1975.01 上海人民出版社；p1 封面、p2–3 目录、p4–166 正文、p167 元数据、p168 封底附录目录）。与基线 A 同刊同版式：每行中位 27 字、行距/页高 0.02815、天头/页高 0.1417（A 为 0.028125 / 0.1437）。
+- 新工作台：`tools/restore_full_book.py` → `notes/full_book_compare.html`（168 页双版对照、页索引抽屉/进度滑块、并排/仅原件/仅还原视图、自适应缩放、原件 1600px 高清放大弹窗、**12 套书刊/阅读字体切换 + 字体总览并排预览**、噪声锚点显示开关、点击行/表格/锚点高亮原图 quad、复制本页 1:1 文本）+ `analysis/full_book_check.json`；`--html-only` 可跳过图片重生成。缩略图与高清图目录 `notes/full_book_img`、`notes/full_book_hi` 均按 `W*SCALE × H*SCALE` 等比生成（修复 2026-12-30 发现的纵向拉伸）。
+- 字体内嵌于 `notes/_fonts/`（WOFF2，OFL 1.1 / 系统字体授权）：FandolSong Bold/Reg、霞鹜新致宋、霞鹜文楷 GB Medium、思源宋体 Noto Serif SC 可变 100–900；外加 Windows 系统字体 SimSun 400/700、KaiTi、FangSong、PMingLiU。修复 `--ff/--fw/--stroke` 定义在 `body` 上覆盖 `<html>` 内联值导致切换无效的问题。
+- 守恒：168 页 / 4,994 行 / 101,400 字，**0 mismatch**；正文流 4,000 行、表格行 136（7 个原生 Table 块 HTML）、页码 158（6 页按页序推算并标 `?`）、seal/未归属锚点 700 条（脱流保留）。
+- **逆向标定原书规则（2026-12-30 v3，取代 v2 的压缩行距补丁）**：`tools/inverse_layout.py` 从 156 个正文页的扫描几何一次性推断原书生成参数，输出 `analysis/inverse_layout.json`（含每参数分位数与样本量）；`restore_full_book.py` 只按这套规则正向生成，不再逐页压缩或跟随扫描偏移。
+  - 版心：长行宽度 75 分位 `2579` 扫描 px → `frame_width_px=562.44`，水平居中（`left/right=111.61`），不跟随各页扫描左右漂移。
+  - 正文两档由页级满行字格宽无先验 2-means 聚类得到：`normal` 27 字/行、`cw=95.15` 扫描 px、`font=20.83px`、`line_height=32.48px`（153 页）；`dense` 32 字/行、`cw=80.69`、`font=17.58px`、`line_height=29.46px`（9 页）。行距取同块相邻行中心距 25 分位（真实 baseline 间距，排除跨块大间距），不再为防溢出把全书压到 25.98px。
+  - 小字档 `font=17.04px`（33 字/行）；脚注行距 `26.68px`、出处/落款行距由各自原生块单独标定。小字按块级语义+相对几何统一判定，整块同档。
+  - 天头 `164.59px`、页码顶 `1050.76px`、安全内容高 `886.17px`；标题 `font=27.69px`、`gap_bottom=40.98px`、顶部零额外下推；段首缩进 `2em`；目录行距由 index 行 y 差标定，同排左右碎片合并。
+  - 脚注区改为 flex `margin-top:auto` 贴版心底，从结构上消除正文/脚注重叠；页码按原生行投票为**奇数 PDF 页左、偶数 PDF 页右**。
+- **正向占位校验与 OCR 异常反查**：`analysis/inverse_layout.json` 按统一规则预测每页末端并给出填充率、距页码余量与诊断；`tools/dom_audit.py` 用 Chrome headless 实测全册几何写入 `analysis/dom_layout_audit.json`。DOM 实测：**越纸 0、压页码 0、脚注压页码 0、正文撞脚注 0**；正文页填充分位 `0.432 / 0.774 / 0.885 / 0.957 / 0.990`（满页 99%，与原生行距 27×32.48=877px / 可用 886.17px 精确吻合；改前统一压缩行距仅占 4/5）。7 个稀疏/紧贴异常页（p24/36/44/59/71/88/166）逐页核对原扫描，全部为密排满页、插图页、表格页或文章/编后结束页，无 OCR 漏行；目录 OCR 把「目」读成「日」按 1:1 保留未纠错；seal 通道 671 条碎片脱流为溯源锚点。
+- 守恒不变：168 页 / 4,994 行 / 101,400 字、**0 mismatch**；工作台显示本页档位/行距/填充率，异常页在页索引中标红框。
+- **v4 全册标题层级与页码规则（2026-12-30 晚，取代 v3 的标题与页码实现）**：从全册 20 个文章起始页与 47 条文中标题统计逆向，消除此前「大标题页居中、第 7 页小一号、p13 小标题放大且贴住上文」三类问题的共同根因，不逐页打补丁：
+  - 页码识别改为**原生标签 + 页码带（y>0.90H）+ 纯页码格式 + 左右外侧位置**三通道；修复 p7「4」被 MinerU 误标 `text` 导致整页降级为 `back-matter`、按 0.818 倍字号渲染的问题；无页码行不再判为正文页（p168 电子书目录清单归入 back-matter）。页码 DOM 直接挂 `.paper`，`top=pageno_top_px=1050.76px` 全书统一，不再随大标题页版心下沉漂移。
+  - 一级标题（`main`，20 页实测 `title_top=256.15px`、`title_sink=91.56px`、`title_font=28.78px`、`title_gap_bottom=38.59px`）：文章起始页版心顶从 `frame_top=164.59px` 统一下沉至 `256.15px`，正文随后贴底排至页码上方；块内多行标题只在末行后加一次 `title_gap_bottom`（修复 p30/p100 两行标题溢出）。同排碎片（如 p89「柏 露」、p165「编 后」）按 `by_row` 合并为一个视觉行。
+  - 文中标题层级由几何+排版惯例全书统一判定：`section`（独立小节，占正文同号 `20.83px` + 加粗居中，上下各空 `paragraph_title_blank_px=31.94px`，短标题按 `min_width_em=6.92` 拉开字距，修复 p13「火上加油」）；`compact`（`附录`/数字编号条目，同号加粗、上下不空行）；`subtitle`（大标题区内的短署名行，随标题区排流不额外留白）。
+  - 验收：DOM 全册 **越纸 0、压页码 0、脚注压页码 0、正文撞脚注 0**；正向占位 `overflow_pages=[]`，正文填充分位 `0.465 / 0.948 / 0.988 / 0.990 / 0.990`；守恒 4,994 行 / 101,400 字 **0 mismatch**。异常反查清单收敛为 9 页（p24/36/44/59/71/78/88/165/166），均为密排满页、插图/表格页或自然结束页。视觉逐行核对 p4/p7/p13 与原扫描对齐。
+- **v5 块级 ↔ 行级数据归一层（2026-12-30 晚，消除“页码行漏检 → 整页降级”这一整类故障）**：`inverse_layout.reconcile_block_lines()` 在标定与渲染前做一次确定性的双层归一——行级是 PP-OCR 检测结果、可能漏检孤立小字；MinerU `middle_json` 原生块是全量结构真值。对文本类块白名单中「行级零命中且块文本非空」的块补一条 `origin="block"` 溯源行（矩形 quad = 块框、`conf=None`，点击可高亮回原件），排除 image/table/footer/equation/code 等有专门建模路径的块；幂等，不改原始 `full_ocr.json`。补行信息进入 `rule.evidence.block_reconciled`、`stat.block_reconciled`、工作台页指标 chip 与 `totals`，作为 OCR 级反查线索显式可见。
+  - 根因：p6/8/10/11/12/80 页码（3/5/7/8/9/77）被 PP-OCR 漏检，但 MinerU 原生 `page_number` 块完整存在；v4 仅看 `lines` 判页类，6 页被误判 `back-matter` 走 `bm-line` 小字 1.4 倍行高兜底（无字符格、无两端对齐、无页码），用户看到“行距很小、比原页更挤、没有页码”；p25 顶部公式噪声块一并补入但归锚点，不污染正文。
+  - 验收：正文页 156 → **163**，补行 7 条；6/8/10/11/12/80 恢复常规档 `20.83px / 32.48px`，页码 `·3·/·5·/·7·/·8·/·9·/·77·` 与奇偶侧一致；全册 168 页 / 5,001 行 / 101,427 字 **0 mismatch**；DOM **越纸 0、压页码 0、脚注压页码 0、正文撞脚注 0**；异常反查清单仍为 9 页。视觉逐行核对 p6/p8/p10/p11/p25 与原扫描对齐。
+- **工作台 v6 全册多页缩略图总览（2026-12-30 夜，`G` 键 /「全册缩略图」按钮）**：168 页逐页双版等比例并排缩略，用于一眼核对全册节奏（大标题下沉、页码奇偶、行距/填充突变、成片异常），并按类筛选直达单页。原扫描侧复用 `full_book_img/*.jpg` 懒加载；还原侧按视口 IntersectionObserver 按需克隆真实 `.paper` DOM 并 `transform:scale()` 缩放，切字体自动重建，零额外图片文件、零新增模型。筛选：全部 / 异常反查 9 / 正文大标题 22 / 文中标题 36 / 密排 9 / 表格 7 / 脚注 / 块补行 7 / 非正文 5；尺寸小中大三档；「定位当前页」、Esc 关闭、点击卡片直达。Chrome headless 实测 168 卡片、0 JS 报错、各筛选与跳转行为正确。
+- **工作台 v8 字形倍率参数（2026-12-31 17:45，`--gs`）**：`rule.glyph_scale`（标定初值 **0.97**，见 v9 更新为 **0.927**）与工具栏滑块（90%–102%）——只缩放字形 `font-size`（正文 cells / 文中标题 / 标题 / 署名 / 小字 / 脚注 / 页码），**字格步进改为以基准字号定死的 px**、行高 px 固定，故字母位置、换行、对齐、版心、行距、填充、页码顶全部不动。依据：实测原书印刷字墨迹高中位 19.4px（24 条满行样本，字格 20.75px，比值 0.933），默认字体 LXGWNeoZhiSong @900 在 20.83px 下墨迹高 20px、宽 21px（0.960 / 超格 0.17px），故取 19.4/20 ≈ 0.97 让字形高与书页接近，肉眼更松。改动：`inverse_layout.py` 增 `glyph_scale`；`restore_full_book.py` 的 `emit_cells` / 文中标题 span 宽由 `em` 改为 `px`（锁步进）、`emit_cells` 的 `padding-left` 由 `em` 改 `px`，所有按档位字号渲染的行内联改 `--lfs`、CSS 统一 `font-size:calc(var(--lfs,var(--fs)) * var(--gs))`；`.line.title` 字号乘 `--gs`、行高改固定 `calc(var(--tfs) * 1.25)`；`.line.byline` 行高固定为 `calc(1.4 * var(--lfs,var(--fs)))`；`.pageno` 字号 `calc(.72em * var(--gs))`；`:root --gs` 由规则注入，滑块调 `html` 的 `--gs` 实时生效（缩略图克隆同继承）。验收：Chrome 实测 gs=1.00 与 0.97 下 p10/p13/p24/p100 的 `.line` top/bottom、行高、字格宽（20.578px）、lastBottom 完全一致，仅 `font-size` 20.83→20.2051px；滑块 94% → 19.5802px 且 metrics 显示 `字形 ×0.940`；DOM 越纸/压页码/脚注压页码/正文撞脚注仍全 0，守恒 5,001 行 / 101,427 字 / 0 mismatch；异常反查仍 9 页；正向占位与填充分位不变。
+- **工作台 v9 默认字形倍率定档 0.927（2026-12-31 18:00）**：用户逐页对照原扫描实测，92.70% 时字形大小最贴近原书，定为默认值。`inverse_layout.py` 的 `rule.glyph_scale` 0.97 → **0.927**；滑块步进 0.25% → **0.1%**（原 0.25% 网格上 92.70 不是合法刻度，浏览器会把滑块吸附到 92.75，且用户拖走后无法再选回 92.70；现 90 + 0.1k 精确命中 92.7，与 `--gs` 三位小数一一对应）。验收：重渲染后 HTML `:root --gs:0.927`、滑块 `value=92.70`、显示 `92.70%`；Chrome 实测正文 computed `font-size` = **19.3094px**（20.83×0.927）、密排 16.2967px、小字/脚注 15.7961px、大标题 26.6781px；滑块 95%→92.7% 往返后 `--gs` 回到 0.927 且字号复原；DOM 全册越纸/压页码/脚注压页码/正文撞脚注仍全 0，守恒 5,001 行 / 101,427 字 / 0 mismatch，异常反查仍 9 页，填充分位与行位不变。
+- **工作台 v7 字体预设与寒蝉锦书宋全版本（2026-12-31）**：默认预览预设改为「2. 霞鹜新致宋（书刊正文宋体）」+ 字重 900；`weightSel` 选项加中文标注（400 常规 / 700 粗体 / 900 特粗），首屏 CSS 默认值与 JS 同步。新增 `tools/build_chill_fonts.py`：从 `ChillJinshuSong_v2.0.zip` 只读提取 GB / Pro 两个系列共 15 个版本，按「GB2312 全字 + 全册用字 + ASCII + 常用标点」7548 字子集化为 woff2 存 `notes/_fonts/chill/`（合计 25.85MB，原 250MB+ OTF 不落盘），清单 `manifest.json` 驱动 `restore_full_book.py` 动态生成 15 条 `@font-face` 与 13–27 号字体预设：GB Light/Regular/Medium/TextRegular/TextMedium/Bold/Heavy、WideRegular/WideBold、CompactLight/CompactRegular/CompactBold、Pro Regular/Soft/Italic。字体总览样本行改为优先取当前页正文最长 `text` 行（不再对封面页只显示单字「摘」）。Chrome 实测：默认 `neozhisong + 900` 生效、27 个字体选项、0 JS 报错、寒蝉 Regular 整页无缺字、全册守恒与 DOM 验收不变。（**2026-12-31 晚已按要求移除该字体**：删除 `notes/_fonts/chill/`、`tools/build_chill_fonts.py` 与工作台内全部相关 `@font-face`/预设，字体预设回到 12 个；重渲染后守恒、DOM 四零验收不变。）
+
+## 6. 已否决路线（不要重做）
+
+1. 为「无 AI」砍掉 MinerU 自带 VLM / Layout / seal / Table / MFR —— 用户严厉纠偏，模型自带能力全开。
+2. 用扫描块坐标绝对定位复刻页面歪斜、裁切偏移、字号漂移 —— 扫描坐标不是版式标准。
+3. 把 OCR 后副产品当「事前预分类」、用主观标签算 P/R、把正确印章/头像称误报 —— 全部撤回。
+4. `text-align-last: justify` / `flex space-between` 做两端对齐 —— 预览不生效或拉扯字距；改为逐字固定字符格 + 标点压缩。
+5. `Noto Serif SC 600` 正文 —— 横画细如线、衬线尖锐，用户否定。
+6. CSS `-webkit-text-stroke` / PDF `2 Tr` 补墨 —— 前者使 PDF 文字层逐字重复，后者被 PDFium 钳成黑块；改用真粗书宋字体本身。
+7. 双层 PDF（原图叠隐藏文本层）—— 不满足需求。
+8. 复杂四层溯源证据链、双向索引、manifest 工程 —— 用户明确只要「点击行 → 高亮原图 quad」的轻量溯源。
+
+## 7. 下一步
+
+按 `MILESTONE_V1_RULES.md` §6 的 SOP 选下一册实际工作：跑全功能扫描 → 抽完整原生行级数据 → 一次标定还原 → 按验收清单核对行数/字数/右边缘/垂直偏差/溯源 → 记录偏差并按需修订 v1.0 规则。**不改规则去迁就单页异常，不把某一册的标定常量写死到全库。**
+
+**夜间预跑产物（2026-12-29 17:59 → 2026-12-30 06:15，全部完成）**：`tools/overnight_precompute.py --series "摘译,朝霞,学习与批判"` 跑完三个系列 **96/96 册**（摘译 27 / 朝霞 33 / 学习与批判 36），**10,384 页 / 434,414 行 / 8,841,161 字，0 失败**，可直接取现成 `full_ocr.json` 做③④，不必等模型。索引 `analysis/overnight_index.json` / `analysis/overnight_progress.jsonl`，日志 `logs/overnight.log`；产物 `runs/O_*/unpacked/middle_json.json` 与 `exp_overnight/O_*/full_ocr.json`（`scan` 图同目录，schema 与主线一致）。`tools/fix_overnight_data.py` 全册复验 0 完整性问题（页数/行数/字数/scan 路径全一致）。若后续再补其他系列，带 `--series` 参数重跑即自动跳过已完成册。
+
+## 8. 文档索引
+
+- 本文件：交接入口、命令、现状、雷区
+- `docs/MILESTONE_V1_RULES.md`：完整规则、数据契约、算法、验收基线、实际工作 SOP、历史留档索引
+- `docs/REQUIREMENTS.md`：历史需求定义（已归档，现行规则以上述两份为准）
+- `notes/full_restore_compare.html`：残缺样册 A 对照工作台（历史基线）
+- `notes/full_book_compare.html`：**完整册 B（168 页）现行对照工作台**；验收图 `notes/full_book_check.png`

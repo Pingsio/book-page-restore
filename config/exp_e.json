@@ -1,0 +1,24 @@
+{
+  "experiment": "E_natural_distribution",
+  "description": "三本整书自然分布 flash 快扫，估计特殊页占比与分流临界",
+  "runs": [
+    {
+      "id": "N_xuexi74_03",
+      "rel": "学习与批判/学习与批判1974.03.pdf",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "N_hongqi76_01",
+      "rel": "红旗/1976/1976-01.pdf",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    },
+    {
+      "id": "N_zhaiyi",
+      "rel": "摘译/摘译 外国自然科学哲学 专辑一 遗传工程专辑 1975.pdf",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    }
+  ]
+}

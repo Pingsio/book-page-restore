@@ -1,0 +1,108 @@
+"""全册 DOM 实测验收：越纸、压页码、正文/脚注重叠、字号一致性与页面填充率。
+
+规则由 inverse_layout.py 标定，DOM 只做实测，不参与生成决策。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import statistics as st
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lab_common import LAB, RUNTIME  # noqa: E402
+
+CHROME = os.environ.get("PAGE_RESTORE_CHROME") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+HTML = LAB / "notes" / "full_book_compare.html"
+TMP = RUNTIME / "tmp"
+OUT = LAB / "analysis" / "dom_layout_audit.json"
+
+INJECT = r"""
+<script>window.addEventListener("load",()=>{
+const out=[];
+document.querySelectorAll("section.pg").forEach((sec,i)=>{
+ const paper=sec.querySelector(".paper");if(!paper)return;
+ const pr=paper.getBoundingClientRect();
+ const pn=sec.querySelector(".pageno");
+ const pnr=pn?pn.getBoundingClientRect():null;
+ let maxB=0,minT=1e9,maxR=0,fs=new Set();
+ sec.querySelectorAll(".frame > .line,.frame > .native-table").forEach(el=>{
+  const r=el.getBoundingClientRect();
+  maxB=Math.max(maxB,r.bottom-pr.top);minT=Math.min(minT,r.top-pr.top);
+  maxR=Math.max(maxR,r.right-pr.left);
+  if(el.classList.contains("cells"))fs.add(getComputedStyle(el).fontSize);
+ });
+ const fn=sec.querySelector(".fn-zone");
+ out.push({p:i+1,H:+(pr.height).toFixed(1),
+  top:minT<1e8?+minT.toFixed(1):0,bottom:+maxB.toFixed(1),
+  fnTop:fn?+(fn.getBoundingClientRect().top-pr.top).toFixed(1):null,
+  fnBot:fn?+(fn.getBoundingClientRect().bottom-pr.top).toFixed(1):null,
+  pnTop:pnr?+(pnr.top-pr.top).toFixed(1):null,
+  contentRight:+maxR.toFixed(1),
+  cellFontSizes:[...fs]});
+});
+document.body.insertAdjacentHTML("beforeend","<pre id=AUDIT>"+JSON.stringify(out)+"</pre>");
+});
+</script>
+"""
+
+
+def main() -> None:
+    TMP.mkdir(parents=True, exist_ok=True)
+    s = HTML.read_text(encoding="utf-8")
+    s = s.replace("<head>", '<head><base href="file:///E:/F/_lab/notes/">', 1)
+    s = s.replace("</style>", ".pg{display:grid !important}</style>", 1)
+    s = s.replace("</body>", INJECT + "</body>", 1)
+    probe = TMP / "wb_dom_audit.html"
+    probe.write_text(s, encoding="utf-8")
+    cmd = [CHROME, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
+           "--window-size=1680,1320", "--virtual-time-budget=25000", "--dump-dom", probe.as_uri()]
+    dom = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout
+    m = re.search(r'<pre id="AUDIT">(.*?)</pre>', dom, re.S)
+    if not m:
+        raise RuntimeError("DOM audit payload missing")
+    raw = json.loads(m.group(1).replace("&quot;", '"').replace("&amp;", "&"))
+
+    check = json.loads((LAB / "analysis" / "full_book_check.json").read_text(encoding="utf-8"))
+    # DOM 与标定分别处于缩放/原尺度；取同一坐标系内的实测天头与页码顶
+    pn_dom = st.median([r["pnTop"] for r in raw if r["pnTop"] is not None])
+    tops = [r["top"] for r, s0 in zip(raw, check["pages"])
+            if s0["class"] == "body" and 0 < r["top"] < pn_dom * 0.4]
+    z = pn_dom / check["rule"]["pageno_top_px"]
+    top = st.median(tops) if tops else check["rule"]["frame_top_px"] * z
+    pn_top = pn_dom
+    rows = []
+    for r, s0 in zip(raw, check["pages"]):
+        over_paper = max(r["bottom"], r["fnBot"] or 0) > r["H"] + 1
+        over_pageno = r["pnTop"] is not None and pn_top > 0 and r["bottom"] > pn_top + 1
+        fn_over_pageno = r["fnBot"] is not None and pn_top > 0 and r["fnBot"] > pn_top + 1
+        fn_overlap = r["fnTop"] is not None and r["fnTop"] < r["bottom"] - 1
+        fill = round((r["bottom"] - top) / (pn_top - top), 3) if pn_top > top else 0.0
+        rows.append({**r, "class": s0["class"], "tier": s0["tier"],
+                     "ocr_lines": s0["ocr_lines"], "ocr_chars": s0["ocr_chars"],
+                     "fill_ratio": fill, "gap_to_pageno_px": round(pn_top - r["bottom"], 1),
+                     "problems": [k for k, v in [("越纸", over_paper), ("压页码", over_pageno),
+                                                 ("脚注压页码", fn_over_pageno), ("正文撞脚注", fn_overlap)]
+                                  if v]})
+    body = [r for r in rows if r["class"] == "body"]
+    fills = [r["fill_ratio"] for r in body]
+    summary = {
+        "pages": len(rows), "body_pages": len(body),
+        "problems": {k: [r["p"] for r in rows if k in r["problems"]]
+                     for k in ("越纸", "压页码", "脚注压页码", "正文撞脚注")},
+        "fill_quantiles": [round(st.quantiles(fills, n=21)[i], 3) for i in (0, 2, 5, 10, 15, 18, 19)],
+        "font_size_combos": {",".join(k): v for k, v in
+                             __import__("collections").Counter(
+                                 tuple(r["cellFontSizes"]) for r in body).most_common()},
+    }
+    OUT.write_text(json.dumps({"rule_snapshot": {"frame_top_px": top, "pageno_top_px": pn_top},
+                               "summary": summary, "pages": rows}, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    print("SUMMARY", json.dumps(summary, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

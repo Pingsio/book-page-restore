@@ -1,0 +1,7 @@
+model:
+  source: modelscope
+  base_dir: E:/F/_runtime/models
+  small_backend: torch
+  onnx_device: gpu
+  vlm:
+    engine: lmdeploy

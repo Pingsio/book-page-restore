@@ -1,0 +1,15 @@
+{
+  "experiment": "F_ocr_raw_deterministic_restore",
+  "description": "仅用 PP-OCRv6 ONNX 行级原始输出 + 确定性程序规则做页级 1:1 还原；零 VLM/LLM 后处理",
+  "dpi": 200,
+  "books": {
+    "hongqi": "红旗/1976/1976-01.pdf",
+    "xuexi": "学习与批判/学习与批判1974.03.pdf",
+    "zhaiyi": "摘译/摘译 外国自然科学哲学 专辑一 遗传工程专辑 1975.pdf"
+  },
+  "pages": {
+    "hongqi": [1, 2, 32, 33, 34, 35, 36, 47, 68],
+    "xuexi": [34, 35, 36],
+    "zhaiyi": [72, 73, 74]
+  }
+}

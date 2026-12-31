@@ -1,0 +1,28 @@
+# ---- 运行产物（体积大 / 含原书扫描与 OCR 文本，不入版本库）----
+/runs/
+/exp_overnight/
+/exp_raw/
+/exp_full_*/
+/logs/
+/samples/
+/notes/
+/analysis/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# ---- 本地临时 ----
+/tmp/

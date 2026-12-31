@@ -1,0 +1,12 @@
+{
+ "experiment": "overnight_precompute",
+ "runs": [
+  {
+   "id": "O_1976_10_1196b749",
+   "rel": "学习与批判/学习与批判1976.10.pdf",
+   "tier": "standard",
+   "ocr_mode": "ocr",
+   "format": "zip"
+  }
+ ]
+}

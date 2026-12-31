@@ -1,0 +1,13 @@
+{
+  "experiment": "D_scale_flash",
+  "description": "同书40页 flash 档规模效应，对照 S_xuexi_40 standard",
+  "runs": [
+    {
+      "id": "S_flash_xuexi_40",
+      "rel": "学习与批判/学习与批判1974.01.pdf",
+      "pages": "1-40",
+      "tier": "flash",
+      "ocr_mode": "ocr"
+    }
+  ]
+}

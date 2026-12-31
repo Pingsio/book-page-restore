@@ -1,0 +1,14 @@
+{
+  "experiment": "G_zhaiyi1975_4_full_ocr_model_restore",
+  "description": "指定文件全册 10 页；MinerU 本地最强完整档，模型自带全部能力全开；扫描后零额外模型，仅确定性规则做页级 1:1 还原",
+  "runs": [
+    {
+      "id": "G_zhaiyi1975_4_standard",
+      "rel": "摘译/摘译  外国哲学历史经济  1975第4期 (上海外国哲学历史经济著作编译组编) (z-lib.org).pdf",
+      "tier": "standard",
+      "ocr_mode": "ocr",
+      "format": "zip",
+      "disable_image_analysis": false
+    }
+  ]
+}
