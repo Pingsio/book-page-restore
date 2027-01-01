@@ -310,6 +310,59 @@ def _toc_heavy_score(gray, l: dict) -> float | None:
     return float(core.sum()) / n
 
 
+def _header_label_style(gray, l: dict) -> dict:
+    """由扫描墨迹判定 header 块（栏目/辑目标签）的版式类型（只分类不改字）：
+
+    - box  : 文字四周 [0.4h,1.15h] 外带内存在连续深色带（花边框标签）→ 楷体花边框；
+    - heavy: 字形笔画粗重（墨迹 3×3 腐蚀存活墨量比高）→ 黑体粗条；
+    - kai  : 其余单行 CJK header → 楷体横题。
+    """
+    import numpy as np
+    x0, y0, x1, y1 = [int(round(v)) for v in l["bbox"]]
+    h = max(1, y1 - y0)
+    w = max(1, x1 - x0)
+    H, W = gray.shape
+    m = gray[max(0, y0):min(H, y1 + 1), max(0, x0):min(W, x1 + 1)] < 140
+    if m.size == 0 or int(m.sum()) < 20:
+        return {"style": "kai", "box": False, "erode_ratio": 0.0}
+    e = (m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
+         & m[:-2, :-2] & m[:-2, 2:] & m[2:, :-2] & m[2:, 2:])
+    er = float(e.sum()) / float(m.sum())
+    # 花边框：四边外带里各存在一条深色覆盖率高的扫描线（菱形/圆圈连成的花边）
+    pad = int(round(1.3 * h))
+    ya, yb = max(0, y0 - pad), min(H, y1 + pad)
+    xa, xb = max(0, x0 - pad), min(W, x1 + pad)
+    sub = gray[ya:yb, xa:xb] < 140
+    oy, ox = y0 - ya, x0 - xa
+    top_r = slice(max(0, oy - int(1.15 * h)), max(0, oy - int(0.40 * h)))
+    bot_r = slice(min(sub.shape[0], oy + (y1 - y0) + int(0.40 * h)),
+                  min(sub.shape[0], oy + (y1 - y0) + int(1.15 * h)))
+    lef_r = slice(max(0, ox - int(0.95 * h)), max(0, ox - int(0.35 * h)))
+    rig_r = slice(min(sub.shape[1], ox + w + int(0.35 * h)),
+                  min(sub.shape[1], ox + w + int(0.95 * h)))
+    cx = slice(ox, ox + w + 1)
+    cy = slice(oy, oy + (y1 - y0) + 1)
+    def _mx(block):
+        return float(block.any(axis=0).mean()) if block.size else 0.0
+    def _my(block):
+        return float(block.any(axis=1).mean()) if block.size else 0.0
+    cov = {
+        "top": _mx(sub[top_r, cx]),
+        "bottom": _mx(sub[bot_r, cx]),
+        "left": _my(sub[cy, lef_r]),
+        "right": _my(sub[cy, rig_r]),
+    }
+    boxed = all(v >= 0.30 for v in cov.values())
+    if boxed:
+        style = "box"
+    elif er >= 0.73:
+        style = "heavy"
+    else:
+        style = "kai"
+    return {"style": style, "box": boxed, "erode_ratio": round(er, 3),
+            "border_cov": {k: round(v, 2) for k, v in cov.items()}}
+
+
 # ---------- 封面（cover）要素分槽与扫描墨迹度量 ----------
 def cover_slots(p: dict) -> dict:
     """封面页 ch 行按角色分槽（标定与渲染共用，保证两处看到同一组要素）：
@@ -506,6 +559,31 @@ def _calibrate_cover(p: dict, gray, gs: float) -> dict:
     return out
 
 
+ORPHAN_CONF_MIN = 0.90  # 未归属原生块的行：置信度低于此值视为扫描噪声锚点（不上正文）
+
+
+def nontext_orphan_lines(p: dict) -> list[dict]:
+    """未归属任何 MinerU 原生块（block_type is None）的 ch 行中，筛出真正的内容行。
+
+    行级 PP-OCR 会检出 MinerU 版式模型未覆盖的正文（图注、表头、无框表格整表等），
+    这些行过去被当成噪声锚点藏起来，造成内容缺失。判据只依赖行自身质量与内容特征：
+    非空、至少 2 个有效字符、OCR 置信度 >= ORPHAN_CONF_MIN；低置信度边缘碎片仍作噪声锚点。
+    同一种判据对全册所有页一致，不针对具体页码。"""
+    out = []
+    for l in p["lines"]:
+        if l.get("channel") != "ch" or l.get("block_type") is not None:
+            continue
+        t = str(l.get("text") or "").strip()
+        if len(t) < 2:
+            continue
+        if (l.get("conf") or 0.0) < ORPHAN_CONF_MIN:
+            continue
+        if not any(("\u4e00" <= c <= "\u9fff") or c.isalnum() for c in t):
+            continue
+        out.append(l)
+    return out
+
+
 def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     """全册一次标定，输出原书规则与可验收的统计证据。"""
     reconcile_block_lines(pages)
@@ -671,7 +749,10 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
             elif l["block_type"] == "page_footnote" and len(l["text"]) >= 8:
                 fn_cws.append(c)
             elif l["block_type"] == "table" and len(l["text"]) >= 3 and (l["bbox"][2] - l["bbox"][0]) < 0.8 * Wp:
-                tbl_cws.append(c)
+                # 只用纯汉字表格行标定字号：含数字/百分号/标点的值列与分散对齐的行会系统性偏小
+                tt = l["text"].strip()
+                if all("\u4e00" <= ch <= "\u9fff" for ch in tt):
+                    tbl_cws.append(c)
             elif l["block_type"] == "header" and len(l["text"]) >= 2:
                 hdr_cws.append(c)
         fn_L = [l for l in L if l["block_type"] == "page_footnote"]
@@ -849,6 +930,109 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
             cover_rule = {"cover_page": cover_pages[0]["page"]}
     cover_evidence = cover_rule.pop("cover_evidence", {"cover_page": None})
 
+    # ---------- 4d. 表格排版标定（无框表：字号 / 行距；列结构由原生 Table HTML + 行几何决定） ----------
+    # 字号用纯汉字表格行的字宽中位（值列数字/分散对齐行不参与，避免把表格压小 10%）；
+    # 行距用每个 Table 块内表格行的 y 中心聚类后的相邻行距中位（行内左右两列视为同一行）。
+    table_font_px = round(st.median(tbl_cws) * SCALE, 2) if tbl_cws else round(small_font * 0.96, 2)
+    tbl_row_gaps: list[float] = []
+    table_block_line_height: dict[str, float] = {}
+    for p in pages:
+        by_tb: dict[int, list[float]] = collections.defaultdict(list)
+        for l in p["lines"]:
+            if l.get("channel") == "ch" and l.get("block_type") == "table":
+                by_tb[l.get("block_index") or 0].append((l["bbox"][1] + l["bbox"][3]) / 2.0)
+        for tb_idx, cs in by_tb.items():
+            cs.sort()
+            if not cs:
+                continue
+            clusters = [[cs[0]]]
+            for c in cs[1:]:
+                if c - clusters[-1][-1] < 0.35 * n_cw:
+                    clusters[-1].append(c)
+                else:
+                    clusters.append([c])
+            meds = [st.median(cl) for cl in clusters]
+            blk_gaps = []
+            for a, b in zip(meds, meds[1:]):
+                d = b - a
+                if 0.8 * n_cw < d < 1.8 * n_cw:
+                    tbl_row_gaps.append(d)
+                    blk_gaps.append(d)
+            # 每张表自己的行距（多行折行的表如 p59 行距 26.7px，单行表 29.4px），逐表记入规则
+            if len(blk_gaps) >= 2:
+                table_block_line_height[f"{p['page']}:{tb_idx}"] = round(st.median(blk_gaps) * SCALE, 2)
+    table_line_height_px = round(st.median(tbl_row_gaps) * SCALE, 2) if tbl_row_gaps else round(n_lh * 0.9, 2)
+
+    # ---------- 4d2. 电子档元数据代码块（code 块）字号 / 行距 / 页内锚点 ----------
+    # 全书仅电子版附加的元数据页（code 块）用：行距 = 同块相邻视觉行中心距中位，
+    # 字号 = 0.83 × 行距（等宽小字行距≈1.2em）；左上锚点取该块行级观测的墨迹左上角。
+    code_rows: list[list[float]] = []
+    code_ys: list[float] = []
+    code_xs: list[float] = []
+    for p in pages:
+        by_cb: dict[int, list[float]] = collections.defaultdict(list)
+        for l in p["lines"]:
+            if l.get("channel") == "ch" and l.get("block_type") == "code" and l["text"].strip():
+                by_cb[l.get("block_index") or 0].append((l["bbox"][1] + l["bbox"][3]) / 2.0)
+                code_xs.append(l["bbox"][0] * SCALE)
+                code_ys.append(l["bbox"][1] * SCALE)
+        for cs in by_cb.values():
+            cs = sorted(cs)
+            rows_c: list[list[float]] = []
+            for c in cs:
+                if rows_c and abs(c - rows_c[-1][-1]) < 0.35 * n_cw:
+                    rows_c[-1].append(c)
+                else:
+                    rows_c.append([c])
+            meds = [st.median(r) for r in rows_c]
+            for a, b in zip(meds, meds[1:]):
+                if 0.6 * n_cw < b - a < 1.6 * n_cw:
+                    code_rows.append([b - a])
+    code_pitches = [x[0] for x in code_rows]
+    code_line_height_px = round(st.median(code_pitches) * SCALE, 2) if code_pitches else round(n_lh * 0.63, 2)
+    code_font_px = round(0.83 * code_line_height_px, 2)
+    code_evidence = {
+        "code_row_samples": len(code_pitches),
+        "code_pitch_scan_median": round(st.median(code_pitches), 2) if code_pitches else None,
+        "code_font_px": code_font_px,
+        "code_line_height_px": code_line_height_px,
+        "code_left_px": round(st.median(code_xs), 2) if code_xs else None,
+        "code_top_px": round(min(code_ys), 2) if code_ys else None,
+    }
+
+    # ---------- 4e. 栏目标签（header 块）版式分类：花边框楷体标签 / 黑体粗条 / 楷体横题 ----------
+    # 分类只依赖该行自身扫描墨迹（四边花边带覆盖率、字形笔画腐蚀存活率），逐页记入规则；
+    # 无 CJK 的 header 行（公式噪声）不参与分类，仍按原样留作锚点。
+    header_styles: dict[str, dict] = {}
+    if scan_loader is not None:
+        for p in pages:
+            for b in p["blocks"]:
+                if b["type"] != "header":
+                    continue
+                cj = [l for l in p["lines"] if l.get("channel") == "ch" and l.get("block_type") == "header"
+                      and l.get("block_index") == b.get("index") and re.search(r"[\u4e00-\u9fff]", l["text"])]
+                if not cj:
+                    continue
+                l = max(cj, key=lambda x: len(x["text"]))
+                header_styles[str(p["page"])] = _header_label_style(scan_loader(p), l)
+    header_label_evidence = {
+        "header_labels": len(header_styles),
+        "header_box": sorted(int(k) for k, v in header_styles.items() if v["style"] == "box"),
+        "header_heavy": sorted(int(k) for k, v in header_styles.items() if v["style"] == "heavy"),
+        "header_kai": sorted(int(k) for k, v in header_styles.items() if v["style"] == "kai"),
+    }
+    table_evidence = {
+        "table_cjk_samples": len(tbl_cws),
+        "table_cjk_cw_scan_median": round(st.median(tbl_cws), 2) if tbl_cws else None,
+        "table_row_gap_samples": len(tbl_row_gaps),
+        "table_row_gap_scan_median": round(st.median(tbl_row_gaps), 2) if tbl_row_gaps else None,
+        "table_font_px": table_font_px,
+        "table_line_height_px": table_line_height_px,
+        "orphan_conf_min": ORPHAN_CONF_MIN,
+        **header_label_evidence,
+        **code_evidence,
+    }
+
     def px_from_cw(samples: list[float], default: float) -> float:
         if not samples:
             return default
@@ -941,15 +1125,23 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
         "toc_dot_dy_px": toc_dot_dy,
         # 封面模板（扫描墨迹一次标定；字号已按默认字形倍率折算，渲染时仍统一乘 --gs）
         **cover_rule,
-        "table_font_px": px_from_cw(tbl_cws, round(small_font * 0.96, 2)),
-        "table_font_ratio": round(px_from_cw(tbl_cws, round(small_font * 0.96, 2)) / n_font, 3),
+        "table_font_px": table_font_px,
+        "table_font_ratio": round(table_font_px / n_font, 3),
+        "table_line_height_px": table_line_height_px,
+        "table_block_line_height_px": table_block_line_height,
+        "code_font_px": code_font_px,
+        "code_line_height_px": code_line_height_px,
+        "code_left_px": code_evidence["code_left_px"] or 0.0,
+        "code_top_px": code_evidence["code_top_px"] or 0.0,
         "header_font_ratio": round(px_from_cw(hdr_cws, n_font) / n_font, 3),
+        "header_styles": header_styles,
         "back_font_ratio": round(px_from_cw(back_cws, n_font) / n_font, 3),
         # 页码奇偶
         "pageno_even_pdf_left": bool(side_votes[(0, True)] > side_votes[(0, False)]),
         "pageno_odd_pdf_left": bool(side_votes[(1, True)] > side_votes[(1, False)]),
         "pageno_side_votes": {f"{k[0]}_{k[1]}": v for k, v in side_votes.items()},
         "col_count": 1,
+        **table_evidence,
         # 可验收证据
         "evidence": {
             "long_line_width_samples": len(long_widths),

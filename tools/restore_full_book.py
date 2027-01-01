@@ -31,6 +31,7 @@ from inverse_layout import (  # noqa: E402
     cover_slots,
     inverse_calibrate,
     is_page_number_line,
+    nontext_orphan_lines,
     parse_toc,
     reconcile_block_lines,
     reconciled_lines,
@@ -41,8 +42,10 @@ DATA = LAB / "exp_overnight" / RUN_ID / "full_ocr.json"
 OUT_DIR = LAB / "notes"
 IMG_DIR = OUT_DIR / "full_book_img"
 HI_DIR = OUT_DIR / "full_book_hi"
+FIG_DIR = OUT_DIR / "full_book_fig"
 IMG_DIR.mkdir(parents=True, exist_ok=True)
 HI_DIR.mkdir(parents=True, exist_ok=True)
+FIG_DIR.mkdir(parents=True, exist_ok=True)
 HI_WIDTH = 1600  # 原件高清放大视图宽度（仅弹窗按需加载，不进入并排对照）
 OUT_HTML = OUT_DIR / "full_book_compare.html"
 OUT_CHECK = LAB / "analysis" / "full_book_check.json"
@@ -111,6 +114,372 @@ def sanitize_table(raw: str) -> tuple[str, int]:
     s.feed(raw or "")
     s.close()
     return "".join(s.out), s.text_chars
+
+
+def _strip_tags(inner: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", inner)).strip()
+
+
+_CJK_WRAP_SP = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+
+
+def parse_table_rows(clean_html: str) -> list[list[dict]]:
+    """把 sanitize_table 后的 <table> 拆成行/单元格（仅含文本与 colspan/rowspan）。"""
+    rows = []
+    for rm in re.finditer(r"<tr[^>]*>(.*?)</tr>", clean_html or "", re.I | re.S):
+        cells = []
+        for cm in re.finditer(r"<(t[dh])\b([^>]*)>(.*?)</\1>", rm.group(1), re.I | re.S):
+            attrs = cm.group(2)
+
+            def _span(name: str) -> int:
+                m = re.search(name + r'="(\d+)"', attrs)
+                return int(m.group(1)) if m else 1
+            inner = _CJK_WRAP_SP.sub("", cm.group(3))
+            cells.append({"tag": cm.group(1).lower(), "inner": inner,
+                          "text": _strip_tags(inner),
+                          "colspan": max(1, _span("colspan")), "rowspan": max(1, _span("rowspan"))})
+        if cells:
+            rows.append(cells)
+    return rows
+
+
+def _grid_place(rows: list[list[dict]]) -> tuple[list[list[tuple[int, dict]]], int]:
+    occ: set[tuple[int, int]] = set()
+    laid: list[list[tuple[int, dict]]] = []
+    maxc = 0
+    for r, row in enumerate(rows):
+        c = 0
+        placed: list[tuple[int, dict]] = []
+        for cell in row:
+            while (r, c) in occ:
+                c += 1
+            placed.append((c, cell))
+            for dr in range(cell.get("rowspan", 1)):
+                for dc in range(cell.get("colspan", 1)):
+                    if dr or dc:
+                        occ.add((r + dr, c + dc))
+            c += cell.get("colspan", 1)
+            maxc = max(maxc, c)
+        laid.append(placed)
+    return laid, maxc
+
+
+def _repair_side_by_side(rows: list[list[dict]], ncols: int) -> tuple[list[list[dict]], bool]:
+    """4 列「左右并排两张两列清单」表格的行修复。
+
+    MinerU Table 模型对跨行/折行单元格的行归属会错位（值列整体错一行），但 4 个列序列本身
+    按阅读顺序是完整正确的；当 4 列序列等长且两列值列以数字为主、两列题名列以汉字为主时，
+    按列序号重新配对成行。普通 4 列等长表按列配对与原行一致，不受影响；列长不等则不修。"""
+    if ncols != 4:
+        return rows, False
+    laid, maxc = _grid_place(rows)
+    if maxc != 4:
+        return rows, False
+    seqs: list[list[dict]] = [[] for _ in range(4)]
+    for placed in laid:
+        for c, cell in placed:
+            if c < 4 and cell["text"]:
+                seqs[c].append(cell)
+    if len({len(x) for x in seqs}) != 1 or len(seqs[0]) < 2:
+        return rows, False
+
+    def numish(cs: list[dict]) -> bool:
+        return sum(1 for x in cs if re.search(r"[0-9]", x["text"])) >= 0.6 * len(cs)
+
+    def cjkish(cs: list[dict]) -> bool:
+        return sum(1 for x in cs if re.search(r"[\u4e00-\u9fff]", x["text"])) >= 0.6 * len(cs)
+    if not (numish(seqs[1]) and numish(seqs[3]) and cjkish(seqs[0]) and cjkish(seqs[2])):
+        return rows, False
+    # 重新配对后的单元格独立成行：原表里错位的 rowspan/colspan 不再适用，一律复位为 1
+    return [[{"tag": seqs[c][k]["tag"], "inner": seqs[c][k]["inner"], "text": seqs[c][k]["text"],
+              "colspan": 1, "rowspan": 1} for c in range(4)] for k in range(len(seqs[0]))], True
+
+
+def _mk_cell(text: str) -> dict:
+    return {"tag": "td", "inner": html.escape(text), "text": text, "colspan": 1, "rowspan": 1}
+
+
+def table_spread_col0(bl_lines: list[dict], rule: dict) -> bool:
+    """表格首列（题名列）是否分散对齐：单行比值 = OCR 墨迹跨度 / (字数 × 标定表格字宽)。
+
+    题名被均匀拉开排满列宽（2 字词拉成 4 字宽、独字居中）时比值 ≥1.3，普通左对齐行
+    ≈0.85~1.05。≥75% 的纯汉字行被拉开才判整列分散对齐（个别「总计」等短词在宽列里被
+    拉开、或个别 2 字词被拉开，不足以判整列）。只依赖该表自身行级观测，不按页码特判。"""
+    cw = rule.get("table_cjk_cw_scan_median") or (rule["table_font_px"] / SCALE)
+    rs = []
+    for l in bl_lines:
+        t = str(l.get("text") or "").strip()
+        if not t or not all("\u4e00" <= c <= "\u9fff" for c in t):
+            continue
+        rs.append((l["bbox"][2] - l["bbox"][0]) / (len(t) * cw))
+    if len(rs) < 3:
+        return False
+    return sum(1 for r in rs if r >= 1.30) >= 0.75 * len(rs)
+
+
+def table_width_from_lines(bl_lines: list[dict], rule: dict, cw_raw: float = 0.0) -> float:
+    """表格宽度由该表数据行的扫描墨迹横向跨度一次量出（无行数据时的兜底）。"""
+    cand = []
+    for l in bl_lines:
+        t = str(l.get("text") or "").strip()
+        if not t or t.startswith(("(", "（")) or t.endswith((":", "：")):
+            continue
+        cand.append(l)
+    if not cand:
+        cand = list(bl_lines)
+    if not cand:
+        return rule["frame_width_px"]
+    x0 = min(l["bbox"][0] for l in cand)
+    x1 = max(l["bbox"][2] for l in cand)
+    return round(min((x1 - x0) * SCALE, rule["frame_width_px"]), 1)
+
+
+def _norm_alnum(t: str) -> str:
+    return "".join(c for c in t if ("\u4e00" <= c <= "\u9fff") or c.isalnum())
+
+
+def _text_est_em(t: str) -> float:
+    """单元格文本的宽度估计（em）：CJK/全角 1.0，数字/字母 0.56，%、+-、,.; 按字体比例。"""
+    w = 0.0
+    for ch in t:
+        if ("\u4e00" <= ch <= "\u9fff") or ("\u3000" <= ch <= "\u303f") or ("\uff00" <= ch <= "\uffef"):
+            w += 1.0
+        elif ch in ",.":
+            w += 0.28
+        elif ch in "+-":
+            w += 0.55
+        elif ch == "%":
+            w += 0.78
+        elif ch.isalnum():
+            w += 0.56
+        else:
+            w += 0.5
+    return w
+
+
+def build_table_fragment(raw_rows: list[list[dict]], bl_lines: list[dict], rule: dict,
+                         spread_col0: bool = False) -> tuple[str, str, str, int, float]:
+    """把逻辑表格行渲染成无框表格（无框线、值列右对齐、题名列可分散对齐、说明/表注/引入行剥离）。
+
+    返回 (leading_html, table_html, trailing_html, ncols, width_px)。列宽由该表自身观测一次定出：
+    - 值列宽 = 该列数值文本宽度上界 + 左右内边距；值列右对齐，值列里的非数值表头（跨列长题头）
+      左对齐并溢出到列右侧（原书即如此）；
+    - 分散对齐表的题名列 = (最长题名字数 + 1.8) 字宽，其余宽度并进值列（值列右锚贴表右缘）；
+    - 其余题的列名宽 = 表数据总宽 − 各值列宽（4 列并排表：两题名列平分）；
+    - 表数据总宽 = 数据行左右墨迹跨度（含两端内边距），上限版心宽；引入行/表注不参与定宽。
+    左右并排的两张两列清单（MinerU 行归属错位）在剔除说明行后按列序号重新配对修复。"""
+    n = len(raw_rows)
+    em = rule["table_font_px"]
+    pad = 0.22 * em
+    laid_all, maxc_all = _grid_place(raw_rows)
+    ncols = max(1, maxc_all)
+    special: dict[int, tuple[str, str, str, str]] = {}  # row -> (kind, inner, align, text)
+    for r, row in enumerate(raw_rows):
+        nonempty = [c for c in row if c["text"]]
+        if ncols >= 2 and len(nonempty) == 1:
+            cell = nonempty[0]
+            txt = cell["text"].strip()
+            if (cell.get("colspan", 1) >= 2 or len(row) == 1
+                    or txt.startswith(("(", "（")) or txt.endswith((":", "："))):
+                kind = "note" if txt.startswith(("(", "（")) else "head"
+                c0 = next((c for c, cl in laid_all[r] if cl is cell), 0)
+                align = "left" if kind == "head" else "center"
+                if kind == "note" and c0 >= 1 and cell.get("colspan", 1) == 1:
+                    align = "right"  # 单列落在值列上的表注随值列右对齐
+                special[r] = (kind, cell["inner"], align, cell["text"])
+
+    def special_html(i: int) -> str:
+        kind, inner, align, _ = special[i]
+        cls = "tbl-noteline" if kind == "note" else "tbl-headline"
+        if kind == "note" and align == "right":
+            cls += " tbl-nr"
+        return f'<div class="{cls}">{inner}</div>'
+
+    data_idx = [i for i in range(n) if i not in special]
+    if not data_idx:
+        return "".join(special_html(i) for i in range(n)), "", "", ncols, 0.0
+    leading_rows = [i for i in range(0, data_idx[0]) if i in special]
+    trailing_rows = sorted(set(i for i in range(data_idx[-1] + 1, n) if i in special)
+                           | set(i for i in range(data_idx[0], data_idx[-1] + 1) if i in special))
+    lead_html = "".join(special_html(i) for i in leading_rows)
+    trail_html = "".join(special_html(i) for i in trailing_rows)
+    data_rows = [raw_rows[i] for i in data_idx]
+
+    repaired, did = _repair_side_by_side(data_rows, ncols)
+    if did:
+        data_rows = repaired
+    dlaid, dmaxc = _grid_place(data_rows)
+    ncols = max(1, dmaxc)
+    col_texts: dict[int, list[str]] = collections.defaultdict(list)
+    for placed in dlaid:
+        for c, cell in placed:
+            if cell["text"]:
+                col_texts[c].append(cell["text"])
+    value_cols: set[int] = set()
+    for c, ts in col_texts.items():
+        if c == 0:
+            continue
+        num = sum(1 for t in ts if re.search(r"[0-9]", t))
+        if num >= 0.6 * len(ts) and st.median([len(t) for t in ts]) <= 14:
+            value_cols.add(c)
+
+    # 数据列宽：只用数据行的扫描观测（说明行/表注按文本归属剔除，不参与定宽）
+    spec_nms = [_norm_alnum(v[3]) for v in special.values() if _norm_alnum(v[3])]
+    data_lines = []
+    for l in bl_lines:
+        nm = _norm_alnum(str(l.get("text") or ""))
+        if any(nm == s0 or (len(s0) >= 4 and (nm in s0 or s0 in nm)) for s0 in spec_nms):
+            continue
+        data_lines.append(l)
+    widths: dict[int, float] | None = None
+    if data_lines and ncols >= 2 and value_cols:
+        left = min(l["bbox"][0] for l in data_lines)
+        num_lines = [l for l in data_lines if re.search(r"\d", str(l.get("text") or ""))]
+        right = max(l["bbox"][2] for l in (num_lines or data_lines))
+        w_total = (right - left) * SCALE + 2 * pad
+        wv: dict[int, float] = {}
+        for c in value_cols:
+            ts = col_texts.get(c, [])
+            num_ts = [t for t in ts if re.search(r"\d", t)] or ts
+            wv[c] = (max(_text_est_em(t) for t in num_ts) * em + 2 * pad) if num_ts else 4 * em
+        name_cols = [c for c in range(ncols) if c not in value_cols]
+        w: dict[int, float] = dict(wv)
+        if len(name_cols) == 1 and name_cols[0] == 0:
+            if spread_col0:
+                maxlen = max((len(t) for t in col_texts.get(0, [])), default=2)
+                wn = (maxlen + 1.8) * em
+                # 值列起始处若另有非数值长题头，题名列宽至少让出该题头在扫描中的起点
+                col0n = {_norm_alnum(t) for t in col_texts.get(0, [])}
+                hdrxs = [l["bbox"][0] for l in data_lines
+                         if not re.search(r"\d", str(l.get("text") or ""))
+                         and _norm_alnum(str(l.get("text") or "")) not in col0n]
+                if hdrxs:
+                    wn = max(wn, (min(hdrxs) - left) * SCALE + pad)
+                base = sum(wv.values())
+                first_v = sorted(value_cols)[0]
+                extra = w_total - wn - base
+                if extra > 0:
+                    w[first_v] += extra  # 分散对齐表：余量并进首个值列，值列右锚贴表右缘
+                w[0] = wn
+            else:
+                w[0] = max(4.0 * em, w_total - sum(wv.values()))
+        elif len(name_cols) >= 2:
+            per = max(3.0 * em, (w_total - sum(wv.values())) / len(name_cols))
+            for c in name_cols:
+                w[c] = per
+        widths = {c: max(1.5 * em, v) for c, v in w.items()}
+        tot = sum(widths.values())
+        if tot > rule["frame_width_px"]:
+            k = rule["frame_width_px"] / tot
+            widths = {c: v * k for c, v in widths.items()}
+    if not widths:
+        wd = table_width_from_lines(bl_lines, rule)
+        widths = {c: wd / ncols for c in range(ncols)}
+    width_px = round(min(sum(widths.values()), rule["frame_width_px"]), 1)
+
+    tr_html = []
+    name0 = col_texts.get(0, [])
+    wide_name = max((len(t.strip()) for t in name0), default=0) >= 4
+    # 短词拉开惯例（原书表格把 2 字词两端拉开到约 3.6 字宽）：仅当该表自身观测到 2 字题名
+    # 扫描墨迹宽度 ≥ 3 字宽时才启用，避免把左对齐紧凑表的 2 字词误拉开。
+    lab2 = {t.strip() for t in name0 if re.fullmatch(r"[\u4e00-\u9fff]{2}", t.strip())}
+    spread2 = False
+    if wide_name and lab2 and not spread_col0:
+        lab2n = {_norm_alnum(x) for x in lab2}
+        for l in bl_lines:
+            if _norm_alnum(str(l.get("text") or "")) in lab2n and (l["bbox"][2] - l["bbox"][0]) * SCALE >= 3.0 * em:
+                spread2 = True
+                break
+    for placed in dlaid:
+        tds = []
+        for c, cell in placed:
+            inner = cell["inner"]
+            if c in value_cols:
+                cls = "tbl-r" if re.search(r"\d", cell["text"]) else "tbl-lh"
+            elif c == 0 and spread_col0:
+                cls = "tbl-c"
+            elif (c == 0 and spread2 and cell.get("colspan", 1) == 1
+                  and re.fullmatch(r"[\u4e00-\u9fff]{2}", cell["text"].strip())):
+                cls = "tbl-l tbl-c2"
+                t0 = cell["text"].strip()
+                inner = f'<span class="lbl2"><i>{html.escape(t0[0])}</i><i>{html.escape(t0[1])}</i></span>'
+            else:
+                cls = "tbl-l"
+            attrs = ""
+            if cell.get("colspan", 1) > 1:
+                attrs += f' colspan="{cell["colspan"]}"'
+            if cell.get("rowspan", 1) > 1:
+                attrs += f' rowspan="{cell["rowspan"]}"'
+            tds.append(f'<td class="{cls}"{attrs}>{inner}</td>')
+        tr_html.append("<tr>" + "".join(tds) + "</tr>")
+    colgroup = "".join(f'<col style="width:{widths.get(c, width_px / ncols):.1f}px">' for c in range(ncols))
+    table_html = (f'<table class="tbl" style="width:{width_px:.1f}px"><colgroup>{colgroup}</colgroup>'
+                  f'<tbody>{"".join(tr_html)}</tbody></table>')
+    return lead_html, table_html, trail_html, ncols, width_px
+
+
+def group_orphan_table(lines: list[dict], rule: dict, cw_raw: float) -> dict | None:
+    """未归属原生块的内容行若构成两列「条目 → 数值」表，则组装为合成表格（行对按 y 对齐）。"""
+    if len(lines) < 4:
+        return None
+    ivs = sorted((l["bbox"][0], l["bbox"][2]) for l in lines)
+    best_gap, cut = 0.0, None
+    run_end = ivs[0][1]
+    for x0, x1 in ivs[1:]:
+        if x0 - run_end > best_gap:
+            best_gap, cut = x0 - run_end, (run_end + x0) / 2.0
+        run_end = max(run_end, x1)
+    if cut is None or best_gap < 1.0 * cw_raw:
+        return None
+    left = [l for l in lines if (l["bbox"][0] + l["bbox"][2]) / 2 < cut]
+    right = [l for l in lines if (l["bbox"][0] + l["bbox"][2]) / 2 >= cut]
+    if not left or not right:
+        return None
+    used: set[int] = set()
+    rows = []
+    for a in sorted(left, key=lambda l: (l["bbox"][1] + l["bbox"][3]) / 2):
+        cy = (a["bbox"][1] + a["bbox"][3]) / 2
+        best, bd = None, None
+        for b in right:
+            if id(b) in used:
+                continue
+            c2 = (b["bbox"][1] + b["bbox"][3]) / 2
+            d = abs(c2 - cy)
+            if best is None or d < bd:
+                best, bd = b, d
+        if best is not None and bd is not None and bd <= 0.6 * cw_raw:
+            used.add(id(best))
+            rows.append([_mk_cell(a["text"]), _mk_cell(best["text"])])
+        else:
+            rows.append([_mk_cell(a["text"]), _mk_cell("")])
+    for b in sorted(right, key=lambda l: (l["bbox"][1] + l["bbox"][3]) / 2):
+        if id(b) not in used:
+            rows.append([_mk_cell(""), _mk_cell(b["text"])])
+    if len(rows) < 2:
+        return None
+    rows.sort(key=lambda r: 0)  # preserve y order from left scan + appended; fine
+    bbox = [min(l["bbox"][0] for l in lines), min(l["bbox"][1] for l in lines),
+            max(l["bbox"][2] for l in lines), max(l["bbox"][3] for l in lines)]
+    return {"type": "table", "index": -1, "synthetic": True, "rows": rows,
+            "source_lines": lines, "bbox_px": bbox, "text": ""}
+
+
+def ensure_figure_asset(p: dict, b: dict) -> str:
+    """按原生 image 块 bbox 从原扫描裁剪图版存独立图片文件，返回工作台相对 URL。"""
+    stem = Path(p["scan"]).stem
+    out = FIG_DIR / f"{stem}_img{b.get('index', 0)}.jpg"
+    x0, y0, x1, y1 = [int(round(v)) for v in b["bbox_px"]]
+    need = not out.exists()
+    if not need:
+        try:
+            with Image.open(out) as im:
+                need = im.size != (x1 - x0, y1 - y0)
+        except Exception:
+            need = True
+    if need:
+        with Image.open(LAB / p["scan"]) as im:
+            im.convert("RGB").crop((x0, y0, x1, y1)).save(out, quality=88, optimize=True)
+    return f"full_book_fig/{out.name}"
 
 
 def sort_reading(lines: list[dict], band: float) -> list[dict]:
@@ -574,19 +943,70 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
     has_doc_title = any(r["level"] == "main" for rows in title_rows.values() for r in rows)
     top_px = rule["title_top_px"] if has_doc_title else rule["frame_top_px"]
     content_px = round(rule["pageno_top_px"] - top_px, 2)
-    # 原生 table 块 bbox 内、未对齐到任何原生块的 ch 行 → 表格列头 caption（仍保留溯源）
+    # 未归属任何原生块的高置信内容行（表格列头 / 图注 / 漏检的无框整表）：按位置归入宿主块或合成表格
     table_cap: dict[int, list[dict]] = collections.defaultdict(list)
-    for l in ch_lines:
-        if id(l) in pn_ids or l["block_type"] is not None:
+    fig_cap: dict[int, list[dict]] = collections.defaultdict(list)
+    orphan_ids: set[int] = set()
+    tbl_hosts = [b for b in blocks if b["type"] == "table"]
+    img_hosts = [b for b in blocks if b["type"] == "image"]
+    free_orphans: list[dict] = []
+    for l in nontext_orphan_lines(p):
+        if id(l) in pn_ids:
             continue
         cx, cy = (l["bbox"][0] + l["bbox"][2]) / 2, (l["bbox"][1] + l["bbox"][3]) / 2
-        for b in blocks:
-            if b["type"] != "table":
-                continue
+        host = None
+        for b in tbl_hosts:
             x0, y0, x1, y1 = b["bbox_px"]
-            if x0 <= cx <= x1 and y0 - 1.5 * cw_raw <= cy <= y1:
-                table_cap[b.get("index")].append(l)
+            if x0 <= cx <= x1 and y0 - 2.5 * cw_raw <= cy <= y1 + 0.5 * cw_raw:
+                host = ("t", b.get("index"))
                 break
+        if host is None:
+            for b in img_hosts:
+                x0, y0, x1, y1 = b["bbox_px"]
+                if x0 - cw_raw <= cx <= x1 + cw_raw and y0 - cw_raw <= cy <= y1 + 5.0 * cw_raw:
+                    host = ("i", b.get("index"))
+                    break
+        if host is None:
+            free_orphans.append(l)
+        elif host[0] == "t":
+            table_cap[host[1]].append(l)
+            orphan_ids.add(id(l))
+        else:
+            fig_cap[host[1]].append(l)
+            # 竖排图题（高 >> 宽）保留为锚点：横排 OCR 对旋转文字不可读，图题字句另取原生块 text
+            if (l["bbox"][3] - l["bbox"][1]) <= 3.0 * max(1.0, l["bbox"][2] - l["bbox"][0]):
+                orphan_ids.add(id(l))
+    # 整版/旋转图版的竖排图题：未归属原生块的低置信竖排行（横排 OCR 读旋转文字不可靠），
+    # 归入其所属 image 块作竖排图题（字句取原生 image 块 text；该 OCR 行仍留作锚点，不纠不删）。
+    img_vcap: dict[int, list[dict]] = collections.defaultdict(list)
+    for b in img_hosts:
+        x0, y0, x1, y1 = b["bbox_px"]
+        for l in ch_lines:
+            if l.get("block_type") is not None or id(l) in pn_ids:
+                continue
+            bx0, by0, bx1, by1 = l["bbox"]
+            if (by1 - by0) <= 3.0 * max(1.0, bx1 - bx0):
+                continue
+            cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+            if y0 <= cy <= y1 and x0 - 2.0 * cw_raw <= cx <= x1 + 2.0 * cw_raw:
+                img_vcap.setdefault(b.get("index"), []).append(l)
+                break
+    # 其余未归属内容行：先试组成两列「条目 → 数值」合成表（MinerU 漏检的整张无框表）；
+    # 组不成表的行各自生成占位块，按阅读顺序插入版面流，不再丢进噪声锚点。
+    pseudo_blocks: list[dict] = []
+    if free_orphans:
+        synth = group_orphan_table(free_orphans, rule, cw_raw)
+        if synth is not None:
+            synth["source_lines"] = sort_reading(free_orphans, 0.6 * cw_raw)
+            pseudo_blocks.append(synth)
+        else:
+            for k, l in enumerate(free_orphans):
+                pseudo_blocks.append({"type": "_orphan", "index": -(k + 1), "bbox_px": l["bbox"],
+                                      "line": l})
+        orphan_ids |= {id(l) for l in free_orphans}
+    if pseudo_blocks:
+        blocks = sorted(list(blocks) + pseudo_blocks,
+                        key=lambda b: (b["bbox_px"][1], b["bbox_px"][0]))
 
     def emit_cells(l: dict, cls: list[str], fs: float, tgt: float,
                    fill: bool = False, pad_em: float = 0.0,
@@ -664,30 +1084,77 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         bl = [l for l in block_lines.get((bt, b.get("index")), []) if id(l) not in pn_ids]
         if bt == "page_number":
             continue  # 已由全书统一页码识别处理（含标签错分为 text 的页码行）
-        if bt in {"footer", "equation"}:
-            # 原生块存在但非正文内容（本册为电子档脚注残留/公式误判），保留为锚点
+        if bt == "footer":
+            # 原生 footer 块位于页码带以下（扫描页边残影），非正文内容，保留为锚点
+            continue
+        if bt == "equation":
+            # 原生 equation 块若内容是出处/落款小字（版式模型误判公式），按小字行排入正文；
+            # 否则仍保留为锚点
+            if is_small_block(bl):
+                for l in bl:
+                    tgt = small_tgt - rule["note_indent_em"]
+                    flow.append(emit_cells(l, ["note"], small_fs, tgt, fill=False,
+                                           pad_em=rule["note_indent_em"]))
+                    orphan_ids.add(id(l))
+                    flow_lines += 1
+                    flow_chars += len(l["text"])
+            continue
+        if bt == "_orphan":
+            l = b["line"]
+            flow.append(f'<div class="line orphan-line" {line_meta(l, lines.index(l))}>'
+                        f'{html.escape(l["text"])}</div>')
+            flow_lines += 1
+            flow_chars += len(l["text"])
             continue
         if bt == "table":
-            clean, html_chars = sanitize_table(str(b.get("text") or ""))
-            if clean.startswith("<table"):
-                bbox_attr = ",".join(str(round(v)) for v in b["bbox_px"])
-                ncols, cg = table_colgroup(clean)
-                clean = clean.replace(">", ">" + cg, 1)
+            bbox_attr = ",".join(str(round(v)) for v in b["bbox_px"])
+            if b.get("synthetic"):
+                rows = b.get("rows", [])
+                bl_tbl = [l for l in b.get("source_lines", []) if id(l) not in pn_ids]
+                clean, html_chars = "", 0
+                caps = []
+                spread = False
+            else:
+                clean, html_chars = sanitize_table(str(b.get("text") or ""))
+                rows = parse_table_rows(clean) if clean.startswith("<table") else []
+                bl_tbl = bl
                 caps = sort_reading(table_cap.get(b.get("index"), []), 0.6 * cw_raw)
+                spread = table_spread_col0(bl, rule)
+            tlh = ((rule.get("table_block_line_height_px") or {}).get(f"{p['page']}:{b.get('index')}")
+                   or rule["table_line_height_px"])
+            if rows or caps:
                 cap_html = ""
                 if caps:
-                    cap_html = '<div class="table-cap">' + "".join(
-                        f'<span {line_meta(l, lines.index(l))}>{html.escape(l["text"])}</span>'
-                        for l in caps) + '</div>'
+                    # 表上方列头（原书无框表的分栏题头，黑体）：按扫描水平位置分左右半区居中显示
+                    mid_x = (b["bbox_px"][0] + b["bbox_px"][2]) / 2
+                    spans = []
+                    for l in caps:
+                        cx = (l["bbox"][0] + l["bbox"][2]) / 2
+                        half = " cap-l" if cx < mid_x else " cap-r"
+                        spans.append(f'<span class="cap-half{half}" {line_meta(l, lines.index(l))}>'
+                                     f'{html.escape(l["text"])}</span>')
+                    cap_html = '<div class="table-cap">' + "".join(spans) + "</div>"
                     table_chars += sum(len(l["text"]) for l in caps)
                     table_lines += len(caps)
-                tbl_txt = html.escape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", clean)).strip(), quote=True)
+                lead, tbl_html, trail, ncols, width = build_table_fragment(rows, bl_tbl, rule, spread)
+                if b.get("synthetic"):
+                    nlines = tbl_html.count("<tr>") + lead.count("<div") + trail.count("<div")
+                    est_h = nlines * tlh + 4.0
+                else:
+                    # 原生表高度取原生 table 块 bbox 高（含题名多行折行后的实际表高），不逐行估算
+                    est_h = ((b["bbox_px"][3] - b["bbox_px"][1]) * SCALE
+                             + (rule["normal_font_px"] * 1.45 if caps else 0.0) + 4.0)
+                tbl_txt = html.escape(re.sub(r"<[^>]+>", " ", lead + tbl_html + trail)
+                                      .strip(), quote=True)
+                tbl_txt = re.sub(r"\s+", " ", tbl_txt)
                 flow.append(f'<div class="native-table" data-bt="table" data-block-bbox="{bbox_attr}" '
-                            f'data-html-chars="{html_chars}" data-txt="{tbl_txt}">{cap_html}{clean}</div>')
+                            f'data-html-chars="{html_chars}" data-h="{est_h:.1f}" data-txt="{tbl_txt}" '
+                            f'style="--tblh:{tlh}px">'
+                            f'{cap_html}{lead}{tbl_html}{trail}</div>')
                 table_blocks.append(b.get("index"))
                 table_html_chars += html_chars
-            table_lines += len(bl)
-            table_chars += sum(len(l["text"]) for l in bl)
+            table_lines += len(bl_tbl)
+            table_chars += sum(len(l["text"]) for l in bl_tbl)
             continue
         if bt == "page_footnote":
             for k, l in enumerate(bl):
@@ -771,18 +1238,48 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         if bt == "header":
             cjk = [l for l in bl if re.search(r"[\u4e00-\u9fff]", l["text"])]
             primary = max(cjk, key=lambda x: sum(1 for c in x["text"] if "\u4e00" <= c <= "\u9fff")) if cjk else None
-            for l in bl:
-                if l is primary:
-                    flow.append(f'<div class="line header" style="font-size:{rule["header_font_ratio"] * rule["font_px"]:.2f}px" '
-                                f'{line_meta(l, lines.index(l))}>{html.escape(l["text"])}</div>')
-                    flow_lines += 1
-                    flow_chars += len(l["text"])
+            if primary is not None:
+                # 栏目标签版式：扫描标定分类（花边框楷体 / 黑体粗条 / 楷体横题），只分类不改字
+                hstyle = (rule.get("header_styles") or {}).get(str(p["page"]), {}).get("style", "kai")
+                meta = line_meta(primary, lines.index(primary))
+                txt = html.escape(primary["text"])
+                if hstyle == "box":
+                    flow.append(f'<div class="hdr-wrap"><span class="hdr-box" {meta}>{txt}</span></div>')
+                elif hstyle == "heavy":
+                    flow.append(f'<div class="line header hdr-heavy" {meta}>{txt}</div>')
+                else:
+                    flow.append(f'<div class="line header hdr-kai" {meta}>{txt}</div>')
+                flow_lines += 1
+                flow_chars += len(primary["text"])
             continue
         if bt == "code":
+            cdlh = rule["code_line_height_px"]
+            cdf = rule["code_font_px"]
+            byc: list[list[dict]] = []
             for l in bl:
-                flow.append(f'<div class="line meta-line" {line_meta(l, lines.index(l))}>{html.escape(l["text"])}</div>')
-                flow_lines += 1
-                flow_chars += len(l["text"])
+                yc = (l["bbox"][1] + l["bbox"][3]) / 2
+                if byc and abs(yc - (byc[-1][0]["bbox"][1] + byc[-1][0]["bbox"][3]) / 2) <= 0.6 * cw_raw:
+                    byc[-1].append(l)
+                else:
+                    byc.append([l])
+            for seq in byc:
+                seq = sort_reading(seq, 0.6 * cw_raw)
+                if len(seq) == 1:
+                    l = seq[0]
+                    flow.append(f'<div class="line meta-line" {line_meta(l, lines.index(l))}>'
+                                f'{html.escape(l["text"])}</div>')
+                else:
+                    parts, prev = [], None
+                    for l in seq:
+                        if prev is not None:
+                            gap = (l["bbox"][0] - prev["bbox"][2]) * SCALE
+                            parts.append(" " * max(1, int(round(gap / (cdf * 0.5)))))
+                        parts.append(l["text"])
+                        prev = l
+                    meta = merged_line_meta([(l, lines.index(l)) for l in seq])
+                    flow.append(f'<div class="line meta-line" {meta}>{html.escape("".join(parts))}</div>')
+                flow_lines += len(seq)
+                flow_chars += sum(len(l["text"]) for l in seq)
             continue
         if bt == "image":
             if cls == "cover" and bl:
@@ -801,10 +1298,68 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                     flow_lines += len(g)
                     flow_chars += sum(len(l["text"]) for l in g)
             else:
-                for l in bl:
-                    flow.append(f'<div class="line image-line" {line_meta(l, lines.index(l))}>{html.escape(l["text"])}</div>')
-                    flow_lines += 1
-                    flow_chars += len(l["text"])
+                x0, y0, x1, y1 = b["bbox_px"]
+                fw, fh = (x1 - x0) * SCALE, (y1 - y0) * SCALE
+                src = ensure_figure_asset(p, b)
+                bbox_attr = ",".join(str(round(v)) for v in b["bbox_px"])
+                caps = sort_reading(fig_cap.get(b.get("index"), []), 0.6 * cw_raw)
+                h_caps: list[dict] = []
+                v_cap = None
+                for l in caps:
+                    if (l["bbox"][3] - l["bbox"][1]) > 3.0 * max(1.0, l["bbox"][2] - l["bbox"][0]):
+                        v_cap = l
+                    else:
+                        h_caps.append(l)
+                if v_cap is None:
+                    vlines = img_vcap.get(b.get("index"), [])
+                    if vlines:
+                        v_cap = vlines[0]
+                plate = fh > 0.45 * rule["paper_height_px"] or fw > 1.05 * rule["frame_width_px"]
+                img_html = (f'<img class="fig-img" src="{src}" width="{fw:.0f}" height="{fh:.0f}" '
+                            f'style="width:{fw:.2f}px;height:{fh:.2f}px" alt="原扫描图版">')
+                v_html, fig_txt = "", ""
+                if v_cap is not None:
+                    # 竖排图题（整版图随图旋转摆放）：横排 OCR 读旋转文字不可靠，图题字句取原生 image 块
+                    # text；该 OCR 行本身仍留作锚点，不纠一字、不丢字符。
+                    vtxt = str(b.get("text") or "").strip() or v_cap["text"]
+                    fig_txt = vtxt
+                    vx = (v_cap["bbox"][0] - x0) * SCALE
+                    vy = (v_cap["bbox"][1] - y0) * SCALE
+                    vlen = (v_cap["bbox"][3] - v_cap["bbox"][1]) * SCALE
+                    vth = (v_cap["bbox"][2] - v_cap["bbox"][0]) * SCALE
+                    vfs = round(vlen / max(1, len(vtxt)), 2)
+                    v_html = (f'<span class="fig-vtitle" style="left:{vx:.1f}px;top:{vy + vlen:.1f}px;'
+                              f'width:{vlen:.1f}px;height:{vth:.1f}px;line-height:{vth:.1f}px;'
+                              f'font-size:{vfs}px">{html.escape(vtxt)}</span>')
+                cap_html, cap_h = "", 0.0
+                if h_caps:
+                    parts = []
+                    for l in h_caps:
+                        t = l["text"]
+                        ascii_heavy = (len(re.findall(r"[A-Za-z]", t))
+                                       > len(re.findall(r"[\u4e00-\u9fff]", t)))
+                        cls = "line fig-cap en" if ascii_heavy else "line fig-cap"
+                        parts.append(f'<div class="{cls}" {line_meta(l, lines.index(l))}>'
+                                     f'{html.escape(t)}</div>')
+                        cap_h += rule["normal_font_px"] * 1.62
+                    cap_html = f'<div class="fig-caps">{"".join(parts)}</div>'
+                    flow_lines += len(h_caps)
+                    flow_chars += sum(len(l["text"]) for l in h_caps)
+                txt_attr = (f' data-txt="{html.escape(fig_txt, quote=True)}"' if fig_txt else "")
+                if plate:
+                    # 整版图版：按图块自身扫描尺寸与位置绝对定位在纸面上（图版是内容本体，非正文行流）
+                    left = x0 * SCALE - rule["frame_left_px"]
+                    top = y0 * SCALE - top_px
+                    est_h = fh + cap_h
+                    flow.append(f'<div class="native-table fig-wrap fig-plate" data-bt="image" '
+                                f'data-block-bbox="{bbox_attr}" data-h="{est_h:.1f}"{txt_attr} '
+                                f'style="left:{left:.1f}px;top:{top:.1f}px;width:{fw:.1f}px;height:{fh:.1f}px">'
+                                f'{img_html}{v_html}{cap_html}</div>')
+                else:
+                    est_h = fh + cap_h + 11.0
+                    flow.append(f'<div class="native-table fig-wrap" data-bt="image" '
+                                f'data-block-bbox="{bbox_attr}" data-h="{est_h:.1f}"{txt_attr}>'
+                                f'{img_html}{v_html}{cap_html}</div>')
             continue
         if bt in {"doc_title", "paragraph_title"}:
             rows = title_rows.get((bt, b.get("index")), [])
@@ -830,6 +1385,15 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 elif level == "subtitle":
                     flow.append(f'<div class="line title-sub" {meta} style="--lfs:{body_fs:.3f}px">'
                                 f'{html.escape(r["text"])}</div>')
+                elif level == "compact":
+                    # 编号小节题 / 附录条目：左对齐（不逐字铺开），附录标签用黑体粗字
+                    txt = r["text"]
+                    if re.match(r"^\s*附录", txt):
+                        flow.append(f'<div class="line ptitle pthead" {meta} '
+                                    f'style="--lfs:{body_fs:.3f}px">{html.escape(txt)}</div>')
+                    else:
+                        flow.append(f'<div class="line ptitle ptleft" {meta} '
+                                    f'style="--lfs:{body_fs:.3f}px">{html.escape(txt)}</div>')
                 else:
                     # 文中标题：与同页正文完全同字号、仅加粗居中；
                     # 短标题按全书标定的最小占宽均匀拉开字距（格宽 px 固定，字形随 --gs）
@@ -906,7 +1470,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             flow_chars += len(l["text"])
 
     # 未进入正文流的行：seal 通道、未归属行、footer/equation 块行、header 非主行 → 原位置锚点
-    used = set(pn_ids)
+    used = set(pn_ids) | orphan_ids
     for cap_l in table_cap.values():
         for l in cap_l:
             used.add(id(l))
@@ -951,6 +1515,9 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
     for frag in flow:
         if 'class="line title-sub' in frag:
             pred_h += body_lh
+        elif 'class="line ptitle' in frag:
+            pred_h += body_lh
+            ptitles += 1
         elif 'class="line cells' in frag:
             head = frag.split('class="line cells ', 1)[1][:40]
             if "ptitle" in head:
@@ -967,16 +1534,17 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 pred_h += rule["title_gap_bottom_px"]
         elif 'class="line byline' in frag:
             pred_h += 1.9 * body_fs
-        elif 'class="line header' in frag:
+        elif 'class="line header' in frag or 'class="hdr-wrap' in frag:
             pred_h += 1.8 * rule["header_font_ratio"] * rule["normal_font_px"]
         elif 'class="native-table' in frag:
-            pred_h += frag.count("<tr") * (rule["table_font_px"] * 1.35) + 12.0
+            m = re.search(r'data-h="([\d.]+)"', frag)
+            pred_h += float(m.group(1)) if m else 0.0
         elif 'class="line cover-line' in frag:
             pred_h += 3.4 * rule["normal_font_px"]
-        elif 'class="line image-line' in frag:
-            pred_h += 2.0 * rule["normal_font_px"]
+        elif 'class="line fig-cap' in frag or 'class="line orphan-line' in frag:
+            pred_h += rule["normal_font_px"] * 1.62
         elif 'class="line meta-line' in frag:
-            pred_h += 1.5 * 0.78 * rule["normal_font_px"]
+            pred_h += rule["code_line_height_px"]
         elif 'class="line bm-line' in frag:
             pred_h += 1.45 * rule["back_font_ratio"] * rule["normal_font_px"]
         elif 'class="pageno' in frag:
@@ -1055,7 +1623,9 @@ def main() -> None:
             f'--tfs:{rule["title_font_px"]}px;'
             f'--nfs:{rule["small_font_px"]}px;--nind:{rule["note_indent_em"]}em;'
             f'--ffs:{rule["small_font_px"]}px;--fg:{rule["footnote_gap_px"]}px;'
-            f'--tbf:{rule["table_font_px"]}px;--tlh:{rule["toc_line_height_px"]}px;'
+            f'--tbf:{rule["table_font_px"]}px;--tblh:{rule["table_line_height_px"]}px;--tlh:{rule["toc_line_height_px"]}px;'
+            f'--cdf:{rule["code_font_px"]}px;--cdlh:{rule["code_line_height_px"]}px;'
+            f'--cdl:{rule["code_left_px"]}px;--cdt:{rule["code_top_px"]}px;'
             f'--toc1:{rule["toc_l1_font_px"]}px;--toc2:{rule["toc_l2_font_px"]}px;'
             f'--tocg:{rule["toc_group_gap_px"]}px;--toci2:{rule["toc_source_indent_px"]}px;'
             f'--tocbi:{rule["toc_box_indent_px"]}px;--tocbwrap:{rule["toc_box_wrap_px"]}px;'
@@ -1210,6 +1780,9 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .line.title-sub{{text-align:center;line-height:var(--lh);margin:0;font-size:calc(var(--lfs,var(--fs)) * var(--gs))}}
 .line.ptitle{{justify-content:center;text-align:center;font-weight:700;line-height:var(--lh);margin:0}}
 .line.ptitle.ptsec{{margin:var(--ptblank) 0}}
+.line.ptitle.ptleft{{display:block;text-align:left;white-space:nowrap;font-size:calc(var(--lfs,var(--fs)) * var(--gs));letter-spacing:.02em}}
+.line.ptitle.pthead{{display:block;text-align:left;white-space:nowrap;font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+ font-weight:900;-webkit-text-stroke:.04em;font-size:calc(1.12 * var(--lfs,var(--fs)) * var(--gs));line-height:1.3;margin:0 0 .35em}}
 .line.note{{font-size:calc(var(--nfs) * var(--gs));color:#1f2937;line-height:var(--ntlh)}}
 .line.byline{{text-align:center;letter-spacing:1.4em;margin:.15em 0 .35em;font-size:calc(var(--lfs,var(--fs)) * var(--gs));line-height:calc(1.4 * var(--lfs,var(--fs)))}}
 .line.header{{text-align:center;font-weight:600;margin:0 0 .4em}}
@@ -1260,8 +1833,26 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
  font-size:calc(var(--cvifs) * var(--gs));font-family:LXGWWenKaiGB,"KaiTi","楷体","STKaiti",serif}}
 .cov:hover{{background:#dbeafe}}
 .cov.active{{background:#fef08a}}
-.line.image-line{{text-align:center;font-size:1.4em;font-weight:700}}
-.line.meta-line{{font-size:.78em;white-space:normal;line-height:1.5;font-family:Consolas,monospace}}
+.fig-wrap{{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;margin:1.75em 0 1.15em}}
+.fig-plate{{position:absolute;display:block;margin:0;align-items:flex-start}}
+.fig-img{{display:block;max-width:none}}
+.fig-caps{{display:flex;flex-direction:column;align-items:center;margin-top:2px}}
+.line.fig-cap{{text-align:center;white-space:nowrap;line-height:1.62;font-size:calc(var(--fs) * var(--gs))}}
+.line.fig-cap.en{{font-size:calc(.88 * var(--fs) * var(--gs))}}
+.line.orphan-line{{text-align:center;white-space:nowrap;line-height:1.62;font-size:calc(var(--fs) * var(--gs))}}
+.fig-vtitle{{position:absolute;display:block;white-space:nowrap;transform:rotate(-90deg);transform-origin:left top;text-align:left;font-weight:400;color:#111}}
+.hdr-wrap{{flex:0 0 auto;display:flex;justify-content:flex-start;margin:0 0 .85em}}
+.hdr-box{{display:inline-block;padding:.30em .55em .30em .92em;line-height:1.15;letter-spacing:.36em;
+ font-family:"KaiTi","楷体","STKaiti","Kaiti SC",LXGWWenKaiGB,serif;font-weight:400;font-size:calc(var(--fs) * var(--gs));
+ border:4px solid transparent;
+ border-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='14' height='14'><path d='M7 1.2 L12.8 7 L7 12.8 L1.2 7 Z' fill='none' stroke='%23111' stroke-width='1.5'/></svg>") 4 round}}
+.line.header.hdr-heavy{{text-align:left;font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+ font-weight:900;-webkit-text-stroke:.05em;font-size:calc(1.12 * var(--fs) * var(--gs));line-height:1.3;margin:0 0 .45em}}
+.line.header.hdr-kai{{text-align:center;letter-spacing:.03em;padding-left:.03em;
+ font-family:"KaiTi","楷体","STKaiti","Kaiti SC",LXGWWenKaiGB,serif;font-weight:400;
+ font-size:calc(1.06 * var(--fs) * var(--gs));line-height:1.35;margin:0 0 .6em}}
+.line.meta-line{{font-size:var(--cdf);white-space:pre-wrap;color:#111;
+ font-family:"SimSun","NSimSun",Consolas,monospace;font-weight:400;line-height:var(--cdlh)}}
 .line.bm-line{{text-align:left;white-space:nowrap;line-height:1.4;margin:0}}
 .pageno{{position:absolute;top:var(--pntf);font-size:calc(.72em * var(--gs));line-height:1;color:#222;font-weight:var(--fw)}}
 .pageno.left{{left:var(--pl)}} .pageno.right{{right:var(--pr)}}
@@ -1269,16 +1860,28 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .fn-zone{{margin-top:auto;font-size:var(--ffs);line-height:var(--nlh);border-top:1px solid #94a3b8;padding-top:.25em}}
 .line.fn{{display:flex;align-items:baseline;white-space:nowrap;line-height:var(--nlh)}}
 .line.fn>span{{display:inline-block;text-align:center}}
-.native-table{{font-size:var(--tbf);line-height:1.12;margin:.18em 0;cursor:pointer}}
-.table-cap{{display:flex;justify-content:space-around;margin:0 0 .15em;font-size:1em;color:#111}}
-.table-cap span{{cursor:pointer;white-space:nowrap}}
-.native-table table{{border-collapse:collapse;width:100%;table-layout:fixed}}
-.native-table td,.native-table th{{border:.5px solid #94a3b8;padding:.02em .18em;vertical-align:middle;word-break:break-all}}
+.native-table{{font-size:var(--tbf);margin:.32em 0 .5em;cursor:pointer}}
+.table-cap{{display:flex;margin:0 0 .12em;color:#111;font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+ font-weight:700;font-size:calc(var(--fs) * var(--gs));line-height:1.42}}
+.table-cap span{{cursor:pointer;white-space:nowrap;flex:1 1 0;text-align:center}}
+.native-table table.tbl{{border-collapse:collapse;border:none;margin:0 auto;table-layout:fixed;background:transparent}}
+.native-table table.tbl td{{border:none;padding:0 .22em;vertical-align:top;word-break:normal;
+ font-size:calc(var(--tbf) * var(--gs));line-height:var(--tblh)}}
+.native-table table.tbl td.tbl-r{{text-align:right;white-space:nowrap;vertical-align:bottom}}
+.native-table table.tbl td.tbl-lh{{text-align:left;white-space:nowrap}}
+.native-table table.tbl td.tbl-l{{text-align:left;text-indent:-1em;padding-left:calc(.22em + 1em)}}
+.native-table table.tbl td.tbl-c{{text-align:center;text-align-last:justify}}
+.native-table table.tbl td.tbl-c2{{text-align:left;text-indent:0;padding-left:.22em;white-space:nowrap}}
+.lbl2{{display:inline-flex;width:3.6em;justify-content:space-between}}
+.lbl2>i{{font-style:normal}}
+.native-table .tbl-headline{{font-size:calc(var(--tbf) * var(--gs));line-height:var(--tblh);text-align:left;margin:0;white-space:nowrap}}
+.native-table .tbl-noteline{{font-size:calc(var(--tbf) * var(--gs));line-height:var(--tblh);text-align:center;margin:0;white-space:nowrap}}
+.native-table .tbl-noteline.tbl-nr{{text-align:right}}
 .anchor{{position:absolute;color:#cbd5e1;font-size:8px;font-weight:400;line-height:1;cursor:pointer;display:none}}
 body.show-anchors .anchor{{display:block}}
 body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;background:#fff}}
 .cls-metadata .frame,.cls-back-matter .frame{{top:var(--pt)}}
-.cls-metadata .frame{{padding:2em;background:#fafafa}}
+.cls-metadata .frame{{left:var(--cdl);right:auto;top:var(--cdt);bottom:auto;width:auto;padding:0;background:transparent}}
 .modal{{display:none;position:fixed;inset:0;background:rgba(15,23,42,.72);z-index:50;align-items:center;justify-content:center;padding:18px}}
 .modal.open{{display:flex}}
 .mbox{{background:#fff;border-radius:10px;max-width:96vw;max-height:94vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.35)}}
