@@ -29,7 +29,7 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
  const pn=sec.querySelector(".pageno");
  const pnr=pn?pn.getBoundingClientRect():null;
  let maxB=0,minT=1e9,maxR=0,fs=new Set();
- sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table").forEach(el=>{
+ sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el").forEach(el=>{
   const r=el.getBoundingClientRect();
   maxB=Math.max(maxB,r.bottom-pr.top);minT=Math.min(minT,r.top-pr.top);
   maxR=Math.max(maxR,r.right-pr.left);

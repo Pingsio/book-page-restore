@@ -28,6 +28,7 @@ from inverse_layout import (  # noqa: E402
     _page_class as page_class,
     audit_layout,
     classify_tier,
+    cover_slots,
     inverse_calibrate,
     is_page_number_line,
     parse_toc,
@@ -477,8 +478,83 @@ def merge_title_rows(p: dict, block_lines: dict, rule: dict) -> dict[tuple, list
     return out
 
 
+def _render_cover_page(p: dict, rule: dict, lines: list[dict]) -> tuple[str, dict]:
+    """封面页：四要素（刊头大字 / 主标题 / 署名行 / 出版社字标+横线）按封面模板绝对定位，
+    纸面中心对齐（不跟随扫描横向漂移）；字号/字距/压缩比全部来自 inverse_layout 的扫描标定。
+    全部 OCR 字符原样进入 DOM（守恒口径不变），seal 重复识别仍脱流为锚点。"""
+    slots = cover_slots(p)
+    H = p["height"]
+    phv = round(H * SCALE, 2)
+    idx = {id(l): j for j, l in enumerate(lines)}
+    used: set[int] = set()
+    flow: list[str] = []
+    anchors: list[str] = []
+    flow_lines = flow_chars = anchor_chars = titles = 0
+
+    mast = "".join(
+        f'<span class="cov cov-m" {line_meta(l, idx[id(l)])}><i>{html.escape(l["text"])}</i></span>'
+        for l in slots["mast"])
+    for l in slots["mast"]:
+        used.add(id(l)); flow_lines += 1; flow_chars += len(l["text"])
+    if mast:
+        flow.append(f'<div class="cov-el cov-mast">{mast}</div>')
+
+    for l in slots["title"]:
+        cells = "".join(f'<span class="cov-tc"><i>{html.escape(ch)}</i></span>' for ch in l["text"])
+        flow.append(f'<div class="cov-el cov cov-title" {line_meta(l, idx[id(l)])}>{cells}</div>')
+        used.add(id(l)); flow_lines += 1; flow_chars += len(l["text"]); titles += 1
+
+    for l in slots["aff"]:
+        cells = "".join(f'<span class="cov-ac"><i>{html.escape(ch)}</i></span>' for ch in l["text"])
+        flow.append(f'<div class="cov-el cov cov-aff" {line_meta(l, idx[id(l)])}>{cells}</div>')
+        used.add(id(l)); flow_lines += 1; flow_chars += len(l["text"])
+
+    for l in slots["imp"]:
+        cells = "".join(f'<span class="cov-w"><i>{html.escape(ch)}</i></span>' for ch in l["text"])
+        flow.append(f'<div class="cov-el cov cov-imp" {line_meta(l, idx[id(l)])}>'
+                    f'<div class="cov-rule"></div><div class="cov-words">{cells}</div></div>')
+        used.add(id(l)); flow_lines += 1; flow_chars += len(l["text"])
+
+    # 未进封面四要素的行（本册为 doc_title 的 seal 通道重复识别）→ 原位置锚点
+    for j, l in enumerate(lines):
+        if id(l) in used:
+            continue
+        anchor_chars += len(l["text"])
+        anchors.append(
+            f'<div class="anchor" {line_meta(l, j)} style="left:{l["bbox"][0] / p["width"] * 100:.2f}%;'
+            f'top:{l["bbox"][1] * SCALE / phv * 100:.2f}%">{html.escape(l["text"][:18])}</div>')
+
+    body = f'<div class="frame cls-cover">{"".join(flow)}</div>{"".join(anchors)}'
+    bottom_px = round(rule["cover_imp_cy_px"] + rule["cover_imp_h_px"] / 2, 2)
+    usable = rule["pageno_top_px"]
+    stat = {
+        "page": p["page"], "class": "cover",
+        "has_doc_title": False, "top_px": 0.0, "ptitles": 0, "pn_label_recovered": False,
+        "ocr_lines": len(lines), "ocr_chars": sum(len(l["text"]) for l in lines),
+        "flow_lines": flow_lines, "table_lines": 0, "pageno_lines": 0,
+        "anchor_lines": len(anchors),
+        "restored_lines": flow_lines + len(anchors),
+        "restored_chars": flow_chars + anchor_chars,
+        "table_blocks": 0, "table_html_chars": 0,
+        "footnote_lines": 0, "para_starts": 0, "titles": titles, "notes": 0,
+        "page_label": "", "pageno_inferred": False,
+        "max_line_width_err_em": 0.0, "max_tail_overflow_em": 0.0,
+        "native_blocks": len(p["blocks"]),
+        "block_reconciled": [l["text"] for l in reconciled_lines(p)],
+        "body_font_px": rule["normal_font_px"], "page_cw_ratio": 1.0,
+        "tier": "normal", "line_height_px": rule["normal_line_height_px"],
+        "pred_height_px": bottom_px, "fill_ratio": round(bottom_px / usable, 3),
+        "gap_to_pageno_px": round(usable - bottom_px, 1),
+        "natural_end": False, "short_line_ratio": 0.0,
+        "ch_ocr_sec": p["ch_ocr_sec"], "seal_ocr_sec": p["seal_ocr_sec"],
+    }
+    return body, stat
+
+
 def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, dict]:
     cls = page_class(p, rule)
+    if cls == "cover" and rule.get("cover_page"):
+        return _render_cover_page(p, rule, p["lines"])
     W, H = p["width"], p["height"]
     lines = p["lines"]
     ch_lines = [l for l in lines if l["channel"] == "ch"]
@@ -986,6 +1062,21 @@ def main() -> None:
             f'--tocbl:{rule["toc_l1_font_px"] * 0.38:.2f}px;--tocbw:{rule["toc_l1_font_px"] * 4.2:.2f}px;'
             f'--tocbh:{rule["toc_l1_font_px"] * 2.14:.2f}px;--thp:{rule["toc_heading_pitch_px"]}px;'
             f'--dotp:{rule["toc_dot_pitch_px"]}px;--dotw:{rule["toc_dot_width_px"]}px;--dotdy:0px'
+            + ((
+                f';--cvmfs:{rule["cover_mast_font_px"]}px;--cvmcy:{rule["cover_mast_cy_px"]}px;'
+                f'--cvmh:{rule["cover_mast_h_px"]}px;--cvmpitch:{rule["cover_mast_pitch_px"]}px;'
+                f'--cvmk:{rule["cover_mast_k"]};'
+                f'--cvtfs:{rule["cover_title_font_px"]}px;--cvtcy:{rule["cover_title_cy_px"]}px;'
+                f'--cvth:{rule["cover_title_h_px"]}px;--cvtadv:{rule["cover_title_adv_px"]}px;'
+                f'--cvtk:{rule["cover_title_k"]};'
+                f'--cvafs:{rule["cover_aff_font_px"]}px;--cvacy:{rule["cover_aff_cy_px"]}px;'
+                f'--cvah:{rule["cover_aff_h_px"]}px;--cvaadv:{rule["cover_aff_adv_px"]}px;'
+                f'--cvak:{rule["cover_aff_k"]};'
+                f'--cvifs:{rule["cover_imp_font_px"]}px;--cvicy:{rule["cover_imp_cy_px"]}px;'
+                f'--cvih:{rule["cover_imp_h_px"]}px;--cvipitch:{rule["cover_imp_pitch_px"]}px;'
+                f'--cvirt:{rule["cover_rule_top_px"] - (rule["cover_imp_cy_px"] - rule["cover_imp_h_px"] / 2):.2f}px;'
+                f'--cvirw:{rule["cover_rule_w_px"]}px;--cvirh:{rule["cover_rule_h_px"]}px'
+            ) if rule.get("cover_page") else '')
         )
 
     html_only = "--html-only" in sys.argv  # 仅重渲染 HTML/JSON，跳过已有扫描缩略图与高清图
@@ -1025,7 +1116,7 @@ def main() -> None:
             f'<span class="hint fhint"></span></div>'
             f'<div class="paper" style="{page_style(stat["tier"], stat["has_doc_title"])}">{body}</div>'
             f'<div class="ph footph"><span>逆向标定原书规则 · 档位 {stat["tier"]} · 行距 {stat["line_height_px"]}px · '
-            f'{"文章起始页（大标题下沉）" if stat["has_doc_title"] else ("文中标题分级排布" if stat["ptitles"] else "正文贴底")} · '
+            f'{"封面模板（刊头/主标题/署名/出版社四要素居中锚点）" if stat["class"] == "cover" else ("文章起始页（大标题下沉）" if stat["has_doc_title"] else ("文中标题分级排布" if stat["ptitles"] else "正文贴底"))} · '
             f'填充 {stat["fill_ratio"]*100:.0f}%</span>'
             f'<span class="hint">点击任一行高亮原字框</span></div></div></section>'
         )
@@ -1147,7 +1238,28 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .cls-toc .line.title{{letter-spacing:calc(var(--thp) - var(--tfs) * var(--gs));text-indent:calc(var(--thp) - var(--tfs) * var(--gs))}}
 .toc-row:hover,.toc-tag:hover{{background:#dbeafe}}
 .toc-row.active,.toc-tag.active{{background:#fef08a}}
-.line.cover-line{{text-align:center;font-size:2.1em;font-weight:700;letter-spacing:.3em;line-height:1.6}}
+.frame.cls-cover{{left:0;right:0;top:0;bottom:0}}
+.cov-el{{position:absolute;left:0;right:0;display:flex;justify-content:center;white-space:nowrap;cursor:pointer}}
+.cov-mast{{top:calc(var(--cvmcy) - var(--cvmh) / 2);height:var(--cvmh);align-items:center}}
+.cov-m{{flex:0 0 auto;width:var(--cvmpitch);text-align:center;line-height:1;font-weight:400;
+ font-size:calc(var(--cvmfs) * var(--gs));font-family:"KaiTi","楷体","STKaiti","Kaiti SC",LXGWWenKaiGB,serif}}
+.cov-m>i{{font-style:normal;display:inline-block;-webkit-text-stroke:.03em;transform:scaleX(var(--cvmk))}}
+.cov-title{{top:calc(var(--cvtcy) - var(--cvth) / 2);height:var(--cvth);align-items:center}}
+.cov-tc{{flex:0 0 auto;width:var(--cvtadv);text-align:center;line-height:1;font-size:calc(var(--cvtfs) * var(--gs))}}
+.cov-tc>i{{font-style:normal;display:inline-block;font-size:inherit;font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+ font-weight:700;-webkit-text-stroke:.02em;transform:scaleX(var(--cvtk))}}
+.cov-aff{{top:calc(var(--cvacy) - var(--cvah) / 2);height:var(--cvah);align-items:center}}
+.cov-ac{{flex:0 0 auto;width:var(--cvaadv);text-align:center;line-height:1;font-size:calc(var(--cvafs) * var(--gs))}}
+.cov-ac>i{{font-style:normal;display:inline-block;font-size:inherit;font-weight:400;-webkit-text-stroke:.02em;
+ font-family:"KaiTi","楷体","STKaiti","Kaiti SC",LXGWWenKaiGB,serif;transform:scaleX(var(--cvak))}}
+.cov-imp{{top:calc(var(--cvicy) - var(--cvih) / 2);height:var(--cvih);align-items:center}}
+.cov-rule{{position:absolute;left:50%;top:var(--cvirt);transform:translateX(-50%);
+ width:var(--cvirw);height:var(--cvirh);background:#111}}
+.cov-words{{display:flex;justify-content:center;align-items:center;width:100%;height:100%}}
+.cov-w{{flex:0 0 auto;width:var(--cvipitch);text-align:center;line-height:1;font-weight:400;-webkit-text-stroke:.03em;
+ font-size:calc(var(--cvifs) * var(--gs));font-family:LXGWWenKaiGB,"KaiTi","楷体","STKaiti",serif}}
+.cov:hover{{background:#dbeafe}}
+.cov.active{{background:#fef08a}}
 .line.image-line{{text-align:center;font-size:1.4em;font-weight:700}}
 .line.meta-line{{font-size:.78em;white-space:normal;line-height:1.5;font-family:Consolas,monospace}}
 .line.bm-line{{text-align:left;white-space:nowrap;line-height:1.4;margin:0}}
@@ -1165,7 +1277,7 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .anchor{{position:absolute;color:#cbd5e1;font-size:8px;font-weight:400;line-height:1;cursor:pointer;display:none}}
 body.show-anchors .anchor{{display:block}}
 body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;background:#fff}}
-.cls-cover .frame,.cls-metadata .frame,.cls-back-matter .frame{{top:var(--pt)}}
+.cls-metadata .frame,.cls-back-matter .frame{{top:var(--pt)}}
 .cls-metadata .frame{{padding:2em;background:#fafafa}}
 .modal{{display:none;position:fixed;inset:0;background:rgba(15,23,42,.72);z-index:50;align-items:center;justify-content:center;padding:18px}}
 .modal.open{{display:flex}}
@@ -1327,7 +1439,7 @@ function paintQuads(g,quads){{
 }}
 function clearHL(){{
  lastQuads=[];
- document.querySelectorAll('.line.active,.anchor.active,.native-table.active,.toc-row.active,.toc-tag.active').forEach(e=>e.classList.remove('active'));
+ document.querySelectorAll('.line.active,.anchor.active,.native-table.active,.toc-row.active,.toc-tag.active,.cov.active').forEach(e=>e.classList.remove('active'));
  const g=$('hlg'+cur); if(g)g.innerHTML='';
  const m=$('msvg'); if(m)m.innerHTML='';
 }}
@@ -1380,7 +1492,7 @@ function openHi(){{
 }}
 function closeHi(){{$('modal').classList.remove('open');}}
 document.querySelectorAll('section.pg').forEach((sec,i)=>{{
- sec.querySelectorAll('.line,.anchor,.native-table,.table-cap span,.toc-row,.toc-tag').forEach(el=>{{
+ sec.querySelectorAll('.line,.anchor,.native-table,.table-cap span,.toc-row,.toc-tag,.cov').forEach(el=>{{
   el.onclick=()=>{{
    clearHL();
    el.classList.add('active');
@@ -1417,7 +1529,7 @@ $('jump').onkeydown=e=>{{if(e.key==='Enter')$('go').click();}};
 $('slider').oninput=()=>show(+$('slider').value-1);
 $('copyBtn').onclick=()=>{{
  const txt=[];
- document.querySelectorAll('section.pg.show .frame .line,section.pg.show .frame .native-table,section.pg.show .frame .toc-row,section.pg.show .frame .toc-tag').forEach(e=>{{
+ document.querySelectorAll('section.pg.show .frame .line,section.pg.show .frame .native-table,section.pg.show .frame .toc-row,section.pg.show .frame .toc-tag,section.pg.show .frame .cov').forEach(e=>{{
   if(e.dataset.txt!==undefined)txt.push(e.dataset.txt);
  }});
  const pn=document.querySelector('section.pg.show .pageno');

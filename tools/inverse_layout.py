@@ -14,6 +14,7 @@ import statistics as st
 from pathlib import Path
 
 SCALE = 0.218  # 视图尺度：3604×5294 → 786×1154（与 10 页基线同尺度）
+GLYPH_SCALE_DEFAULT = 0.927  # 渲染层字形倍率默认值（用户逐页对照定档，见 WORKLOG v9）
 
 
 def _q(vals: list[float], p: float) -> float:
@@ -110,6 +111,10 @@ def _page_class(p: dict, rule: dict | None = None) -> str:
     pn = [l for l in L if rule and is_page_number_line(p, l, rule)]
     body = [l for l in L if l.get("block_type") == "text" and l not in pn]
     if not pn:
+        # 封面页（PDF 第 1 页，含刊头大图/主标题且无页码）：不再要求「无正文行」——
+        # 封面本身就带署名行与出版社行（text 块），旧条件会把封面误降级为 back-matter。
+        if p.get("page") == 1 and ("doc_title" in bts or "image" in bts):
+            return "cover"
         return "cover" if "image" in bts and not body else "back-matter"
     return "body"
 
@@ -305,6 +310,202 @@ def _toc_heavy_score(gray, l: dict) -> float | None:
     return float(core.sum()) / n
 
 
+# ---------- 封面（cover）要素分槽与扫描墨迹度量 ----------
+def cover_slots(p: dict) -> dict:
+    """封面页 ch 行按角色分槽（标定与渲染共用，保证两处看到同一组要素）：
+    - mast 刊头大字：image 块内的行（本册「摘」「译」为原生 image 块）；无 image 块时退用页顶 40% 内的 1–2 字短行；
+    - title 主标题：doc_title 块行（多行取最长一行，其余并入署名槽按中部行处理）；
+    - aff 署名行：非刊头/标题行中 y 中心位于页上部（<0.68H）的行；
+    - imp 出版社字标：y 中心位于页底（≥0.68H）的行。
+    行级 seal 通道重复识别不进槽（仍按锚点保留）。"""
+    blocks = sorted(p["blocks"], key=lambda b: (b["bbox_px"][1], b["bbox_px"][0]))
+    L = [l for l in p["lines"] if l.get("channel") == "ch" and str(l.get("text", "")).strip()]
+    by_blk: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for l in L:
+        by_blk[(l["block_type"], l.get("block_index"))].append(l)
+    H = p["height"]
+
+    def ymid(l: dict) -> float:
+        return (l["bbox"][1] + l["bbox"][3]) / 2.0
+
+    mast: list[dict] = []
+    for b in blocks:
+        if b["type"] == "image":
+            mast += by_blk.get(("image", b.get("index")), [])
+    if not mast:
+        mast = [l for l in L if len(l["text"].strip()) <= 2 and ymid(l) < 0.4 * H]
+    mset = {id(l) for l in mast}
+    title = [l for l in L if l["block_type"] == "doc_title" and id(l) not in mset
+             and len(l["text"].strip()) >= 2]
+    if len(title) > 1:
+        main = max(title, key=lambda l: len(l["text"]))
+        title = [main]
+    tset = {id(l) for l in title}
+    rest = [l for l in L if id(l) not in mset and id(l) not in tset]
+    return {
+        "mast": sorted(mast, key=lambda l: l["bbox"][0]),
+        "title": sorted(title, key=ymid),
+        "aff": sorted([l for l in rest if ymid(l) < 0.68 * H], key=ymid),
+        "imp": sorted([l for l in rest if ymid(l) >= 0.68 * H], key=ymid),
+    }
+
+
+# 封面渲染所选字体的墨迹度量（Chrome 100px 字号实测，room: 系统 KaiTi / SimHei）：
+# 「墨迹高 / 字号」「墨迹宽 / 字号」——用于把扫描墨迹尺寸换算成渲染字号，不含任何扫描位置信息
+COVER_FONT_METRICS = {
+    # h/w 比值为无描边纯字体墨迹比；*_stroke 为匹配原书印刷墨重叠加的描边宽（em），
+    # 描边居中于字廓、令墨迹外接框各向扩出 stroke/2，故有效高/宽比 = r + stroke。
+    "kai_mast_h": 0.88, "kai_mast_w": (0.88, 0.91), "kai_mast_stroke": 0.03,    # 楷体刊头「摘」「译」
+    "hei_title_h": 0.98, "hei_title_w": 0.985, "hei_title_stroke": 0.02,        # 黑体主标题
+    "kai_aff_h": 0.89, "kai_aff_w": 0.99, "kai_aff_stroke": 0.02,               # 楷体署名行（长楷：scaleX 压缩）
+    "lxgw_imp_h": 0.875, "lxgw_imp_stroke": 0.03,  # 霞鹜文楷（内嵌）出版社字标：整行墨迹高比
+}
+
+
+def _ink_bbox_scan(gray, x0: float, y0: float, x1: float, y1: float,
+                   thr: int = 150, min_row: int = 2):
+    """灰度扫描裁剪区内的墨迹外接框（逐行至少 min_row 个墨点，剔除孤立扫描噪点）。"""
+    import numpy as np
+    H, W = gray.shape
+    x0 = max(0, int(round(x0))); y0 = max(0, int(round(y0)))
+    x1 = min(W, int(round(x1))); y1 = min(H, int(round(y1)))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    sub = gray[y0:y1, x0:x1] < thr
+    rows = sub.sum(axis=1)
+    ys = np.where(rows >= min_row)[0]
+    xs = np.where(sub.any(axis=0))[0]
+    if not len(ys) or not len(xs):
+        return None
+    return (x0 + int(xs[0]), y0 + int(ys[0]), x0 + int(xs[-1]) + 1, y0 + int(ys[-1]) + 1)
+
+
+def _calibrate_cover(p: dict, gray, gs: float) -> dict:
+    """封面页标定：从原扫描墨迹量出四要素（刊头/主标题/署名/出版社字标+横线）的
+    墨迹高、墨迹宽、中心 y、字距与字标步进，再按所选字体墨迹比换算成渲染字号（含默认字形倍率）。
+    版面锚点只取纸面中心与纸高（印刷模板），不跟随扫描横向漂移；字形缩放比 scaleX 仅用于
+    使字体墨迹宽度与扫描墨迹宽度一致（楷体/黑体字形与原书长楷/粗黑略有出入）。"""
+    import numpy as np
+    slots = cover_slots(p)
+    out: dict = {"cover_page": p["page"]}
+    ev: dict = {"cover_page": p["page"]}
+    M = COVER_FONT_METRICS
+
+    def ink(l: dict, mx: float, my: float, thr: int = 150):
+        x0, y0, x1, y1 = l["bbox"]
+        bw, bh = x1 - x0, y1 - y0
+        return _ink_bbox_scan(gray, x0 - mx * bw, y0 - my * bh, x1 + mx * bw, y1 + my * bh, thr)
+
+    # 1) 刊头：各字墨迹框（同排共用基线）→ 墨迹带高、带中心、字心距、字形压缩比
+    mbbs = [bb for bb in (ink(l, 0.15, 0.15) for l in slots["mast"]) if bb]
+    if mbbs:
+        mt = min(b[1] for b in mbbs); mbot = max(b[3] for b in mbbs)
+        mh = round((mbot - mt) * SCALE, 2)
+        mcy = round((mt + mbot) / 2 * SCALE, 2)
+        mcx = sorted((b[0] + b[2]) / 2 for b in mbbs)
+        mpitch = round(st.median([b - a for a, b in zip(mcx, mcx[1:])]) * SCALE, 2) if len(mcx) >= 2 else 0.0
+        mfs = round(mh / ((M["kai_mast_h"] + M["kai_mast_stroke"]) * gs), 2)
+        mw = round(st.median([b[2] - b[0] for b in mbbs]) * SCALE, 2)
+        nat_w = (sum(M["kai_mast_w"]) / len(M["kai_mast_w"]) + M["kai_mast_stroke"]) * mfs * gs
+        mk = round(mw / nat_w, 3) if nat_w else 1.0
+        out.update({"cover_mast_font_px": mfs, "cover_mast_cy_px": mcy, "cover_mast_h_px": mh,
+                    "cover_mast_pitch_px": mpitch, "cover_mast_k": mk})
+        ev.update({"cover_mast_glyphs": len(mbbs), "cover_mast_ink_h_px": mh, "cover_mast_cy_px": mcy,
+                   "cover_mast_pitch_px": mpitch, "cover_mast_ink_w_median_px": mw, "cover_mast_k": mk})
+
+    # 2) 主标题（黑体）：整行墨迹高 / 宽，逐字等格步进 = 墨迹宽 / 字数
+    if slots["title"]:
+        tl = slots["title"][0]
+        bb = ink(tl, 0.08, 0.30)
+        if bb:
+            tw = round((bb[2] - bb[0]) * SCALE, 2); th = round((bb[3] - bb[1]) * SCALE, 2)
+            tcy = round((bb[1] + bb[3]) / 2 * SCALE, 2)
+            n = len(tl["text"])
+            tfs = round(th / ((M["hei_title_h"] + M["hei_title_stroke"]) * gs), 2)
+            tadv = round(tw / n, 2)
+            nat = (M["hei_title_w"] + M["hei_title_stroke"]) * n * tfs * gs
+            out.update({"cover_title_font_px": tfs, "cover_title_cy_px": tcy, "cover_title_h_px": th,
+                        "cover_title_adv_px": tadv, "cover_title_k": round(tw / nat, 3) if nat else 1.0})
+            ev.update({"cover_title_chars": n, "cover_title_ink_w_px": tw, "cover_title_ink_h_px": th,
+                       "cover_title_cy_px": tcy, "cover_title_adv_px": tadv, "cover_title_k": out["cover_title_k"]})
+
+    # 3) 署名行（长楷）：整行墨迹高 / 宽；字号由墨迹高定，scaleX 由逐字步进定（原书为长体字）
+    if slots["aff"]:
+        al = slots["aff"][0]
+        bb = ink(al, 0.06, 0.10)
+        if bb:
+            aw = round((bb[2] - bb[0]) * SCALE, 2); ah = round((bb[3] - bb[1]) * SCALE, 2)
+            acy = round((bb[1] + bb[3]) / 2 * SCALE, 2)
+            n = len(al["text"])
+            afs = round(ah / ((M["kai_aff_h"] + M["kai_aff_stroke"]) * gs), 2)
+            aadv = round(aw / n, 2)
+            nat = (M["kai_aff_w"] + M["kai_aff_stroke"]) * n * afs * gs
+            out.update({"cover_aff_font_px": afs, "cover_aff_cy_px": acy, "cover_aff_h_px": ah,
+                        "cover_aff_adv_px": aadv, "cover_aff_k": round(aw / nat, 3) if nat else 1.0})
+            ev.update({"cover_aff_chars": n, "cover_aff_ink_w_px": aw, "cover_aff_ink_h_px": ah,
+                       "cover_aff_cy_px": acy, "cover_aff_adv_px": aadv, "cover_aff_k": out["cover_aff_k"]})
+
+    # 4) 出版社字标：上部通长横线（行墨量 ≥0.6 峰值的顶段）+ 横线下逐字行草字标
+    if slots["imp"]:
+        il = slots["imp"][0]
+        x0, y0, x1, y1 = il["bbox"]
+        bw, bh = x1 - x0, y1 - y0
+        cx0 = max(0, int(x0 - 0.15 * bw)); cx1 = min(gray.shape[1], int(x1 + 0.15 * bw))
+        cy0 = max(0, int(y0 - 0.5 * bh)); cy1 = min(gray.shape[0], int(y1 + 0.5 * bh))
+        sub = gray[cy0:cy1, cx0:cx1] < 150
+        rows = sub.sum(axis=1)
+        mx = int(rows.max()) if rows.size else 0
+        if mx > 0:
+            rmask = rows >= 0.6 * mx
+            first = int(np.argmax(rmask)); last = first
+            while last + 1 < len(rows) and rmask[last + 1]:
+                last += 1
+            rcols = np.where(sub[first:last + 1].any(axis=0))[0]
+            rx0 = cx0 + int(rcols[0]); rx1 = cx0 + int(rcols[-1]) + 1
+            rw = rx1 - rx0
+            rthick = float(rows[first:last + 1].sum()) / max(1, rw)
+            rtop = cy0 + first
+            g = sub[last + 3:]                    # 跳过横线斜尾 2 行
+            grows = np.where(g.sum(axis=1) >= 2)[0]
+            gcols = np.where(g.any(axis=0))[0]
+            n = len(il["text"])
+            if len(grows) and len(gcols):
+                gtop = cy0 + last + 3 + int(grows[0]); gbot = cy0 + last + 3 + int(grows[-1]) + 1
+                gh = round((gbot - gtop) * SCALE, 2)
+                gcy = round((gtop + gbot) / 2 * SCALE, 2)
+                ifs = round(gh / ((M["lxgw_imp_h"] + M["lxgw_imp_stroke"]) * gs), 2)
+                # 字标步进：列投影按 ≥6px 间隔聚成字簇（剔除 1px 宽噪点簇），簇数=字数时取簇心均差
+                col = g.sum(axis=0) >= 2
+                xs = np.where(col)[0]
+                clusters: list[tuple[int, int]] = []
+                if len(xs):
+                    s0 = int(xs[0]); pv = int(xs[0])
+                    for x in xs[1:]:
+                        if x - pv > 6:
+                            clusters.append((s0, pv + 1)); s0 = int(x)
+                        pv = int(x)
+                    clusters.append((s0, pv + 1))
+                clusters = [c for c in clusters if c[1] - c[0] >= 5]
+                if len(clusters) == n and n >= 2:
+                    ccs = [(a + b) / 2 for a, b in clusters]
+                    ipitch = round(float(np.mean(np.diff(ccs))) * SCALE, 2)
+                else:
+                    ipitch = round(rw / max(1, n) * SCALE, 2)
+                out.update({"cover_imp_font_px": ifs, "cover_imp_cy_px": gcy, "cover_imp_h_px": gh,
+                            "cover_imp_pitch_px": ipitch,
+                            "cover_rule_top_px": round(rtop * SCALE, 2),
+                            "cover_rule_h_px": round(rthick * SCALE, 2),
+                            "cover_rule_w_px": round(rw * SCALE, 2)})
+                ev.update({"cover_imp_chars": n, "cover_imp_ink_h_px": gh, "cover_imp_cy_px": gcy,
+                           "cover_imp_pitch_px": ipitch, "cover_imp_clusters": len(clusters),
+                           "cover_rule_top_px": out["cover_rule_top_px"],
+                           "cover_rule_h_px": out["cover_rule_h_px"],
+                           "cover_rule_w_px": out["cover_rule_w_px"],
+                           "cover_imp_ink_w_px": round((int(gcols[-1]) + 1 - int(gcols[0])) * SCALE, 2)})
+    out["cover_evidence"] = ev
+    return out
+
+
 def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     """全册一次标定，输出原书规则与可验收的统计证据。"""
     reconcile_block_lines(pages)
@@ -399,6 +600,7 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     pn_y0, pn_y1 = [], []
     side_votes = collections.Counter()
     toc_infos, fn_gaps = [], []
+    cover_pages: list[dict] = []
     indent_ratios, note_indents = [], []
     tbl_cws, hdr_cws, back_cws, fn_cws = [], [], [], []
 
@@ -419,6 +621,9 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
             continue
         if cls == "toc":
             toc_infos.append((p, parse_toc(p, frame_left_scan, frame_w_scan, n_cw)))
+            continue
+        if cls == "cover":
+            cover_pages.append(p)
             continue
         B = [l for l in L if l["block_type"] == "text"]
         DT = [l for l in L if l["block_type"] == "doc_title" and re.search(r"[\u4e00-\u9fff]", l["text"])]
@@ -632,6 +837,18 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
         if src_dxs:
             toc_scan_evidence["toc_source_indent_samples"] = len(src_dxs)
 
+    # ---------- 4c. 封面（cover）标定：四要素（刊头 / 主标题 / 署名 / 出版社字标+横线） ----------
+    # 封面是唯一一页的展示版式，没有同页多行样本可统计；版面模板常量由该页扫描墨迹一次标定，
+    # 横向一律锚定纸面中心（不跟随扫描漂移）。同系列 27 册封面核对过模板比例一致（见 analysis 记录），
+    # 故这些常量是「该系列封面模板」而非单页偶然坐标。无扫描时不出封面模板（渲染退用旧堆叠流）。
+    cover_rule: dict = {"cover_page": None}
+    if cover_pages:
+        if scan_loader is not None:
+            cover_rule = _calibrate_cover(cover_pages[0], scan_loader(cover_pages[0]), GLYPH_SCALE_DEFAULT)
+        else:
+            cover_rule = {"cover_page": cover_pages[0]["page"]}
+    cover_evidence = cover_rule.pop("cover_evidence", {"cover_page": None})
+
     def px_from_cw(samples: list[float], default: float) -> float:
         if not samples:
             return default
@@ -700,7 +917,7 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
         # 默认字体（霞鹜新致宋 @900）在 20.83px 字号下墨迹高 20px（比值 0.960），
         # 初版按 19.4/20 取 0.97；2026-12-31 用户逐页实测滑块默认定为 0.927（92.70%）。
         # 只缩放字形（font-size），字格步进/行高/版心/缩进/换行全部保持 px 固定不变。
-        "glyph_scale": 0.927,
+        "glyph_scale": GLYPH_SCALE_DEFAULT,
         # 附属块
         "footnote_font_px": px_from_cw(fn_cws, small_font),
         "footnote_font_ratio": round(px_from_cw(fn_cws, small_font) / n_font, 3),
@@ -722,6 +939,8 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
         "toc_dot_pitch_px": toc_dot_pitch,
         "toc_dot_width_px": toc_dot_width,
         "toc_dot_dy_px": toc_dot_dy,
+        # 封面模板（扫描墨迹一次标定；字号已按默认字形倍率折算，渲染时仍统一乘 --gs）
+        **cover_rule,
         "table_font_px": px_from_cw(tbl_cws, round(small_font * 0.96, 2)),
         "table_font_ratio": round(px_from_cw(tbl_cws, round(small_font * 0.96, 2)) / n_font, 3),
         "header_font_ratio": round(px_from_cw(hdr_cws, n_font) / n_font, 3),
@@ -771,6 +990,7 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
             "toc_box_wrap_samples": len(toc_box_wraps),
             "toc_heading_samples": len(toc_head_pitch),
             **toc_scan_evidence,
+            "cover_evidence": cover_evidence,
             "block_reconciled": {p["page"]: [l["text"] for l in reconciled_lines(p)]
                                  for p in pages if reconciled_lines(p)},
         },
