@@ -1080,19 +1080,27 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     if scan_loader is not None:
         for p in pages:
             for b in p["blocks"]:
-                if b["type"] != "header":
+                if b["type"] not in ("header", "paragraph_title", "text"):
                     continue
-                cj = [l for l in p["lines"] if l.get("channel") == "ch" and l.get("block_type") == "header"
+                cj = [l for l in p["lines"] if l.get("channel") == "ch" and l.get("block_type") == b["type"]
                       and l.get("block_index") == b.get("index") and re.search(r"[\u4e00-\u9fff]", l["text"])]
                 if not cj:
                     continue
                 l = max(cj, key=lambda x: len(x["text"]))
-                header_styles[str(p["page"])] = _header_label_style(scan_loader(p), l)
+                # 非 header 块只验天头短行（拦下正文行与文章大标题），靠扫描花边带客观分类
+                if b["type"] != "header" and not (len(cj) == 1 and len(l["text"]) <= 10
+                        and l["bbox"][1] < 0.28 * p["height"]
+                        and (l["bbox"][2] - l["bbox"][0]) < 0.4 * p["width"]):
+                    continue
+                hs = _header_label_style(scan_loader(p), l)
+                header_styles[f"{p['page']}:{b.get('index')}"] = hs
+                if b["type"] == "header":
+                    header_styles[str(p["page"])] = hs
     header_label_evidence = {
         "header_labels": len(header_styles),
-        "header_box": sorted(int(k) for k, v in header_styles.items() if v["style"] == "box"),
-        "header_heavy": sorted(int(k) for k, v in header_styles.items() if v["style"] == "heavy"),
-        "header_kai": sorted(int(k) for k, v in header_styles.items() if v["style"] == "kai"),
+        "header_box": sorted(k for k, v in header_styles.items() if v["style"] == "box" and ":" in k),
+        "header_heavy": sorted(k for k, v in header_styles.items() if v["style"] == "heavy" and ":" in k),
+        "header_kai": sorted(k for k, v in header_styles.items() if v["style"] == "kai" and ":" in k),
     }
     table_evidence = {
         "table_cjk_samples": len(tbl_cws),

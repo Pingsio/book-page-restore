@@ -51,7 +51,7 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
  // 重叠自检：全页可见内容元素（锚点 .anchor 默认 display:none 为溯源层，不参与）
  const els=[];
  sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table:not(.fig-plate),"
-   +".frame > .cols2 > .vcol,.frame > .fig-plate,.cov-el,.hdr-afloat").forEach(el=>{
+   +".frame > .cols2 > .vcol,.frame > .fig-plate,.cov-el").forEach(el=>{
    const st0=getComputedStyle(el);if(st0.display==="none"||st0.visibility==="hidden")return;
    const r=el.getBoundingClientRect();if(r.width<1||r.height<1)return;
    els.push({el,kind:el.classList.contains("fig-plate")?"image":"text",r});
@@ -67,6 +67,20 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
    const thr=(A.kind==="image"||B.kind==="image")?0.05:0.20;
    if(area>thr*minA)ovs.push({a:A.kind,b:B.kind,ia:+ia.toFixed(0),ib:+ib.toFixed(1),frac:+(area/minA).toFixed(2)});
  }
+ const lines=[];
+ sec.querySelectorAll(".frame > .line[data-bbox]").forEach(el=>{
+  const bb=el.getAttribute("data-bbox").split(",");if(bb.length<4)return;
+  const r=el.getBoundingClientRect();
+  let cx=null;
+  const spans=el.querySelectorAll(":scope > span");
+  if(spans.length){
+   const a=spans[0].getBoundingClientRect(), b=spans[spans.length-1].getBoundingClientRect();
+   cx=+((a.left+b.right)/2-pr.left).toFixed(1);
+  }
+  const item={top:+(r.top-pr.top).toFixed(1),x0:+bb[0],y0:+bb[1],x1:+bb[2],y1:+bb[3],
+              c:el.className,cx:cx,t:(el.textContent||"").slice(0,24)};
+  lines.push(item);
+ });
  out.push({p:i+1,H:+(pr.height).toFixed(1),
   top:minT<1e8?+minT.toFixed(1):0,bottom:+maxB.toFixed(1),pnBottom:+maxBpn.toFixed(1),pnX:pnrX,
   fnTop:fn?+(fn.getBoundingClientRect().top-pr.top).toFixed(1):null,
@@ -74,6 +88,7 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
   pnTop:pnr?+(pnr.top-pr.top).toFixed(1):null,
   contentRight:+maxR.toFixed(1),
   cellFontSizes:[...fs],
+  lines:lines,
   overlaps:ovs.slice(0,12),ovN:ovs.length});
 });
 document.body.insertAdjacentHTML("beforeend","<pre id=AUDIT>"+JSON.stringify(out)+"</pre>");
@@ -112,6 +127,8 @@ def main() -> None:
     z = pn_dom / check["rule"]["pageno_top_px"]
     top = st.median(tops) if tops else check["rule"]["frame_top_px"] * z
     pn_top = pn_dom
+    rule = check["rule"]
+    center_x = (rule["frame_left_px"] + rule["frame_width_px"] / 2) * z
     rows = []
     for r, s0 in zip(raw, check["pages"]):
         over_paper = max(r["bottom"], r["fnBot"] or 0) > r["H"] + 1
@@ -120,19 +137,51 @@ def main() -> None:
         fn_over_pageno = r["fnBot"] is not None and pn_top > 0 and r["fnBot"] > pn_top + 1
         fn_overlap = r["fnTop"] is not None and r["fnTop"] < r["bottom"] - 1
         fill = round((r["bottom"] - top) / (pn_top - top), 3) if pn_top > top else 0.0
+        # 居中块对齐：扫描几何为版心居中短行的行，DOM 字格中心须落在版心中心（±4px）
+        W = s0["width"]
+        k = 786.0 / W * z if W else z
+        _lh = rule["dense_line_height_px"] if s0["tier"] == "dense" else rule["normal_line_height_px"]
+        _dt = [ln["y0"] for ln in r.get("lines", []) if "line title" in ln["c"]]
+        dt_y0 = min(_dt) if _dt else None
+        off_bad, center_diag = [], []
+        for ln in r.get("lines", []):
+            if ln.get("cx") is None or "cells" not in ln["c"]:
+                continue
+            w_px = (ln["x1"] - ln["x0"]) * k
+            c_px = (ln["x0"] + ln["x1"]) / 2 * k
+            if (0.08 * W * k < w_px < 0.55 * W * k
+                    and abs(c_px - center_x) < 0.025 * W * k
+                    and not re.search(r"[。！？，、；：&]", ln["t"])):
+                off = ln["cx"] - center_x
+                if abs(off) > 4.0:
+                    center_diag.append((ln["t"], round(off, 1)))
+                    # 硬判据只针对「大标题后署名/落款区」：其余居中出处续行可能受
+                    # OCR 截断首字影响，留作诊断不扩大为全局规则（防过度泛化）。
+                    if dt_y0 is not None and 0 <= (ln["y0"] - dt_y0) * k <= 4 * _lh:
+                        off_bad.append((ln["t"], round(off, 1)))
+        center_off = off_bad[:6]
+        # 标题前内容错推：扫描首行位于标题带以上，但 DOM 被整体推到标题带起点
+        title_push = False
+        if s0.get("has_doc_title") and r.get("lines"):
+            first = min(r["lines"], key=lambda a: a["top"])
+            title_push = (first["y0"] * k < rule["title_top_px"] * z - 30
+                          and first["top"] > rule["frame_top_px"] * z + 30)
         rows.append({**r, "class": s0["class"], "tier": s0["tier"],
                      "ocr_lines": s0["ocr_lines"], "ocr_chars": s0["ocr_chars"],
                      "fill_ratio": fill, "gap_to_pageno_px": round(pn_top - r["bottom"], 1),
+                     "center_off": center_off, "title_push": title_push,
                      "problems": [k for k, v in [("越纸", over_paper), ("压页码", over_pageno),
                                                  ("脚注压页码", fn_over_pageno), ("正文撞脚注", fn_overlap),
-                                                 ("元素重叠", r.get("ovN", 0) > 0)]
+                                                 ("元素重叠", r.get("ovN", 0) > 0),
+                                                 ("居中块偏心", bool(off_bad)), ("标题前错推", title_push)]
                                   if v]})
     body = [r for r in rows if r["class"] == "body"]
     fills = [r["fill_ratio"] for r in body]
     summary = {
         "pages": len(rows), "body_pages": len(body),
         "problems": {k: [r["p"] for r in rows if k in r["problems"]]
-                     for k in ("越纸", "压页码", "脚注压页码", "正文撞脚注", "元素重叠")},
+                     for k in ("越纸", "压页码", "脚注压页码", "正文撞脚注", "元素重叠",
+                               "居中块偏心", "标题前错推")},
         "overlap_worst": [(r["p"], r["overlaps"][0]) for r in
                           sorted([r for r in rows if r.get("ovN")],
                                  key=lambda x: -x["ovN"])[:12]],
