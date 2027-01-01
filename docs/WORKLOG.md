@@ -130,3 +130,23 @@
 - `docs/REQUIREMENTS.md`：历史需求定义（已归档，现行规则以上述两份为准）
 - `notes/full_restore_compare.html`：残缺样册 A 对照工作台（历史基线）
 - `notes/full_book_compare.html`：**完整册 B（168 页）现行对照工作台**；验收图 `notes/full_book_check.png`
+
+## 9. 跨册参数化 + 第二册全流程（2027-01-01，提交 03a6dba，快照 0005/0006）
+
+**可复用性改造**：`SCALE` 不再写死 0.218（`scale_for_pages(pages)` = VIEW_W/中位扫描宽，第一册 0.21795 / 第二册 0.226448）；`restore_full_book.py` 增加 `configure(run_id, title)`（第一册保持 `notes/`+`analysis/` 根路径，其他册写 `notes/<run_id>/`+`analysis/<run_id>/`，标题从 PDF 名推导）；`dom_audit.py`/`checkpoint.py` 支持 `--book`；新增一键入口 **`tools/run_volume.py <pdf_rel>`**（扫描→抽行→渲染→审计→打印守恒，第二册扫描早已落盘全程 ~3 分钟、零 GPU）。
+
+**第二册 O_1975_2_bc8e7510（摘译 1975 第 2 期，169 页）系统性根因修复**（全部为全册规则，非逐页补丁）：
+1. 图块行泄漏：地图页图内标注行被 `rendered_buckets` 标记已渲染但从未计数 → `consumed_ids` 实际消费才标记；非封面图块行自动落锚点。
+2. 一页多 index 块目录重复渲染 → `toc_res`/`toc_unit_owner` 页级解析一次、单元按 y 归属。
+3. `cls` 变量遮蔽 → `cap_cls`。
+4. 目录三层间距（条目/篇间/节间）混测 → 双峰守卫 `_two_means` 拆分 `toc_pitch`/`toc_group_gap`（第一册单峰走旧口径不变）。
+5. 同页混排字号区 → 块级档位（块内 ≥2 行 ≥8 字 cw 中位就近归属 dense/normal）。
+6. 块级行距实测（诗页/紧排）；窄栏块不加 justify 拉伸。
+7. 双栏诗页 `verse2col`、图文并排页 `sidecol` 页级特例类（`_render_vcol` 栏流）。
+8. **文中标题上下空白逐题实测**（本轮核心）：`.frame` 是 flex 流 **margin 不折叠**，相邻空白必须只归属一侧——归属规则：题行与下邻行空白归本题 `mb`；上邻是 ptsec 题行或 doc_title 则本题 `mt=0`（防双计），上邻是正文行则实测中线距−行距，clamp [0, 2×行距]；页面首个流元素的题实测框顶→题顶并扣半行距 `(body_lh−body_fs×gs)/2`；无干净邻行回退全书标定值。`data-mt/data-mb` 进 DOM，`pred_h` 优先解析。
+9. **栏头在大标题上方**（第二册 p4/24/107/114）：doc_title 页框顶=标题位，栏头入流把整页推低 35-77px → 改为扫描位绝对定位 `hdr-afloat`（不占流、计锚点桶、pred 不计）。
+10. 压页码审计判据升级：元素级 JS 跟踪与页码矩形水平相交元素的 max bottom（`pnBottom`），消除整版照片贴页码误报。
+
+**验收**：第一册 5001 行/101427 字 mismatch 0、四零保持（抽查 p13 标题页无回退）；第二册 4988 行/99160 字 mismatch 0（flow 4031+table 36+pageno 164+anchor 757）、四零达成（越纸/压页码/脚注压页码/正文撞脚注全 0）；目视复核 p2/45/51/67/70/114 逐行对齐。pred 前向估算对 p59（混排字号页，估 20.5px 实际贴合）/p140/141（1px）仍偏保守，DOM 实测为准，记为已知限制。
+
+**遗留**：① 正文大型 `paragraph_title` 题头字号仍偏小（标题分级待统一标定，第一册遗留）；② MinerU 把部分花边框栏头（如 p45「人物志」、p51「关于战争问题」）分类为 `paragraph_title`，按 ptsec 渲染丢失花边框（栏头样式标定只覆盖 `header` 块）；③ `pg_harness2.py` 里纸张尺寸硬编码为第一册值，仅诊断用不影响主线。
