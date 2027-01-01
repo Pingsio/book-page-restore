@@ -427,6 +427,11 @@ COVER_FONT_METRICS = {
     "hei_title_h": 0.98, "hei_title_w": 0.985, "hei_title_stroke": 0.02,        # 黑体主标题
     "kai_aff_h": 0.89, "kai_aff_w": 0.99, "kai_aff_stroke": 0.02,               # 楷体署名行（长楷：scaleX 压缩）
     "lxgw_imp_h": 0.875, "lxgw_imp_stroke": 0.03,  # 霞鹜文楷（内嵌）出版社字标：整行墨迹高比
+    # KaiTi 数字实测（Chrome 100px 纯字体墨迹高/宽比）：汉字高宽比 0.89/0.99 不适用于数字，
+    # 直接套用会把期号「2」字号压小约 20%、横压到 0.5（第二册封面教训）
+    "kai_digit_h": 0.68, "kai_digit_gap": 0.627,
+    "kai_digit_w": {"0": 0.42, "1": 0.21, "2": 0.41, "3": 0.40, "4": 0.47,
+                    "5": 0.42, "6": 0.44, "7": 0.42, "8": 0.42, "9": 0.42},
 }
 
 
@@ -497,21 +502,40 @@ def _calibrate_cover(p: dict, gray, gs: float) -> dict:
             ev.update({"cover_title_chars": n, "cover_title_ink_w_px": tw, "cover_title_ink_h_px": th,
                        "cover_title_cy_px": tcy, "cover_title_adv_px": tadv, "cover_title_k": out["cover_title_k"]})
 
-    # 3) 署名行（长楷）：整行墨迹高 / 宽；字号由墨迹高定，scaleX 由逐字步进定（原书为长体字）
-    if slots["aff"]:
-        al = slots["aff"][0]
+    # 3) 署名/题下各行（长楷）：逐行量墨迹高/宽、字号与 scaleX；多行时按各行实测
+    #    相对中心距分布（同封面模板的纸面中心基准，不跟随扫描横向漂移）。单行册与旧标量口径一致
+    aff_lines = []
+    for al in slots["aff"]:
         bb = ink(al, 0.06, 0.10)
-        if bb:
-            aw = round((bb[2] - bb[0]) * SCALE, 2); ah = round((bb[3] - bb[1]) * SCALE, 2)
-            acy = round((bb[1] + bb[3]) / 2 * SCALE, 2)
-            n = len(al["text"])
+        if not bb:
+            continue
+        aw = round((bb[2] - bb[0]) * SCALE, 2); ah = round((bb[3] - bb[1]) * SCALE, 2)
+        acy = round((bb[1] + bb[3]) / 2 * SCALE, 2)
+        txt = al["text"].strip()
+        n = len(al["text"])
+        is_digit = bool(re.fullmatch(r"[0-9 ]+", txt))
+        if is_digit:
+            # 纯数字行：字号按数字墨迹高比换算，自然宽按逐字实测宽 + 间隔（含侧边距）求和
+            afs = round(ah / ((M["kai_digit_h"] + M["kai_aff_stroke"]) * gs), 2)
+            nd = sum(1 for c in txt if c.isdigit())
+            nat = (sum(M["kai_digit_w"][c] for c in txt if c.isdigit())
+                   + M["kai_digit_gap"] * (n - nd) + M["kai_aff_stroke"] * nd) * afs * gs
+        else:
             afs = round(ah / ((M["kai_aff_h"] + M["kai_aff_stroke"]) * gs), 2)
-            aadv = round(aw / n, 2)
             nat = (M["kai_aff_w"] + M["kai_aff_stroke"]) * n * afs * gs
-            out.update({"cover_aff_font_px": afs, "cover_aff_cy_px": acy, "cover_aff_h_px": ah,
-                        "cover_aff_adv_px": aadv, "cover_aff_k": round(aw / nat, 3) if nat else 1.0})
-            ev.update({"cover_aff_chars": n, "cover_aff_ink_w_px": aw, "cover_aff_ink_h_px": ah,
-                       "cover_aff_cy_px": acy, "cover_aff_adv_px": aadv, "cover_aff_k": out["cover_aff_k"]})
+        aadv = round(aw / n, 2)
+        aff_lines.append({"font_px": afs, "cy_px": acy, "h_px": ah, "adv_px": aadv,
+                          "k": round(aw / nat, 3) if nat else 1.0, "chars": n})
+    if aff_lines:
+        a0 = aff_lines[0]
+        out.update({"cover_aff_font_px": a0["font_px"], "cover_aff_cy_px": a0["cy_px"],
+                    "cover_aff_h_px": a0["h_px"], "cover_aff_adv_px": a0["adv_px"],
+                    "cover_aff_k": a0["k"], "cover_aff_lines": aff_lines})
+        ev.update({"cover_aff_chars": a0["chars"], "cover_aff_ink_w_px": a0["adv_px"] * a0["chars"],
+                   "cover_aff_ink_h_px": a0["h_px"], "cover_aff_cy_px": a0["cy_px"],
+                   "cover_aff_adv_px": a0["adv_px"], "cover_aff_k": a0["k"],
+                   "cover_aff_line_count": len(aff_lines)})
+
 
     # 4) 出版社字标：上部通长横线（行墨量 ≥0.6 峰值的顶段）+ 横线下逐字行草字标
     if slots["imp"]:

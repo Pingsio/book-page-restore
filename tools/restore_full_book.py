@@ -919,9 +919,16 @@ def _render_cover_page(p: dict, rule: dict, lines: list[dict]) -> tuple[str, dic
         flow.append(f'<div class="cov-el cov cov-title" {line_meta(l, idx[id(l)])}>{cells}</div>')
         used.add(id(l)); flow_lines += 1; flow_chars += len(l["text"]); titles += 1
 
-    for l in slots["aff"]:
+    aff_lines = rule.get("cover_aff_lines") or []
+    for j, l in enumerate(slots["aff"]):
         cells = "".join(f'<span class="cov-ac"><i>{html.escape(ch)}</i></span>' for ch in l["text"])
-        flow.append(f'<div class="cov-el cov cov-aff" {line_meta(l, idx[id(l)])}>{cells}</div>')
+        # 多行 aff 同槽时用各自墨迹量出的字号与相对中心距，避免全叠在 --cvacy 一条线上
+        _al = aff_lines[j] if j < len(aff_lines) else None
+        _sty = (f'top:calc({_al["cy_px"]:.2f}px - {_al["h_px"]:.2f}px / 2);'
+                f'height:{_al["h_px"]:.2f}px;--cvafs:{_al["font_px"]:.3f}px;'
+                f'--cvaadv:{_al["adv_px"]:.3f}px;--cvak:{_al["k"]:.3f}' if _al else "")
+        flow.append(f'<div class="cov-el cov cov-aff" {line_meta(l, idx[id(l)])}'
+                    + (f' style="{_sty}"' if _sty else "") + f'>{cells}</div>')
         used.add(id(l)); flow_lines += 1; flow_chars += len(l["text"])
 
     for l in slots["imp"]:
@@ -1094,7 +1101,6 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         return f'<div class="line cells {" ".join(cls)}" {meta}{style}>{txt}</div>'
 
     flow, footnotes, anchors, table_blocks = [], [], [], []
-    side_layer: list[str] = []  # sidecol 旁栏（纸面绝对定位层，不计守恒锚点数）
     table_html_chars = 0
     flow_lines = flow_chars = table_lines = table_chars = pageno_lines = pageno_chars = anchor_chars = 0
     toc_h = 0.0
@@ -1250,7 +1256,8 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             page_special = {"mode": "sidecol", "img": _img, "side_ids": [id(b) for b in _side]}
 
     def _render_vcol(col_lines: list[dict], pitch: float, fs: float,
-                     bold_ids: set[int] | None = None) -> tuple[str, float]:
+                     bold_ids: set[int] | None = None,
+                     top_override: float | None = None) -> tuple[str, float]:
         """栏流：栏内行按扫描 x 观测缩进、实测行距排；返回 (html, 首行 top)。"""
         cx0 = min(l["bbox"][0] for l in col_lines) * SCALE
         cx1 = max(l["bbox"][2] for l in col_lines) * SCALE
@@ -1262,7 +1269,8 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             cls = ["verse", "ptv"] if bold_ids and id(l) in bold_ids else ["verse"]
             items.append(emit_cells(l, cls, fs, tgt, fill=False,
                                     pad_px=pad, lh=pitch))
-        top = min(l["bbox"][1] for l in col_lines) * SCALE - top_px
+        top = (top_override if top_override is not None
+               else min(l["bbox"][1] for l in col_lines) * SCALE - top_px)
         return (f'<div class="vcol" style="left:{cx0 - rule["frame_left_px"]:.1f}px;'
                 f'top:{top:.1f}px;width:{width:.1f}px">' + "".join(items) + "</div>"), top
 
@@ -1295,12 +1303,12 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             _right = [l for l in _mlines if l["bbox"][0] >= _cut]
             col_a, _ta = _render_vcol(_left, _pitch, body_fs, bold_ids=_pt_line_ids)
             col_b, _tb = _render_vcol(_right, _pitch, body_fs, bold_ids=_pt_line_ids)
-            _bot = max((max(l["bbox"][3] for l in c) for c in (_left, _right) if c), default=0)
-            special_h = (_bot - min(l["bbox"][1] for l in _mlines)) * SCALE + _pitch
+            special_h = max(len(_left), len(_right)) * _pitch
             special_html = (f'<div class="cols2" data-h="{special_h:.1f}" '
                             f'style="height:{special_h:.1f}px">{col_a}{col_b}</div>')
-        else:  # sidecol：旁图文字按扫描位逐行绝对定位（纸面层，与 fig-plate 同基准），
-            # 图上/下方通栏块留在正文流；旁栏行计入正文桶，side_layer 不占守恒锚点数
+        else:  # sidecol：旁图文字进正文流栏容器（与 verse2col 同源栏流模型）。
+            # 扫描坐标只用于分栏归属、栏宽/缩进与实测行距；栏内按流排，图上/下方通栏块
+            # 按原块序正常穿插，不用扫描绝对位置、不复刻扫描漂移
             for b in blocks:
                 if id(b) in page_special.get("side_ids", ()):
                     special_member_ids.add(id(b))
@@ -1316,15 +1324,12 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             _pt_ids = {id(l) for b in blocks if b["type"] == "paragraph_title"
                        and id(b) in special_member_ids
                        for l in block_lines.get(("paragraph_title", b.get("index")), [])}
-            _parts = []
-            for l in sorted(_mlines, key=lambda x: (x["bbox"][1], x["bbox"][0])):
-                _tgt = max(4.0, (l["bbox"][2] - l["bbox"][0]) * SCALE / max(1, len(l["text"])))
-                _cells = emit_cells(l, ["ptv"] if id(l) in _pt_ids else ["verse"],
-                                    _fs, _tgt, fill=False, pad_px=0.0, lh=body_lh)
-                _parts.append(f'<div class="side-l" style="left:{l["bbox"][0] * SCALE:.1f}px;'
-                              f'top:{l["bbox"][1] * SCALE:.1f}px">{_cells}</div>')
-            side_layer.append(f'<div class="sidecol-abs">{"".join(_parts)}</div>')
-            special_html = ""  # 旁栏不占正文流
+            _ys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in _mlines)
+            _g = [b2 - a2 for a2, b2 in zip(_ys, _ys[1:]) if 40 < b2 - a2 < 140]
+            _pitch = round(st.median(_g) * SCALE, 2) if len(_g) >= 4 else body_lh
+            col, _top = _render_vcol(_mlines, _pitch, _fs, bold_ids=_pt_ids, top_override=0.0)
+            special_h = len(_mlines) * _pitch
+            special_html = f'<div class="cols2" data-h="{special_h:.1f}" style="height:{special_h:.1f}px">{col}</div>'
         for b in blocks:
             if id(b) in special_member_ids:
                 for l in block_lines.get((b["type"], b.get("index")), []):
@@ -1820,8 +1825,8 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
 
     frame_cls = f"frame cls-{cls}"
     fn_html = f'<div class="fn-zone">{"".join(footnotes)}</div>' if footnotes else ""
-    body = (f'<div class="{frame_cls}">{"".join(flow)}{fn_html}</div>{pn_html}'
-            f'{"".join(anchors)}{"".join(side_layer)}')
+    body = f'<div class="{frame_cls}">{"".join(flow)}{fn_html}</div>{pn_html}{"".join(anchors)}'
+
 
     # 正向占位校验：按全书统一规则累算内容高度，与原书页码顶比较
     pred_h, ptitles = 0.0, 0
@@ -2183,9 +2188,6 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .fig-vtitle{{position:absolute;display:block;white-space:nowrap;transform:rotate(-90deg);transform-origin:left top;text-align:left;font-weight:400;color:#111}}
 .hdr-wrap{{flex:0 0 auto;display:flex;justify-content:flex-start;margin:0 0 .85em}}
 .hdr-afloat{{position:absolute;font-weight:var(--fw);color:#111}}
-.sidecol-abs{{position:absolute;left:0;top:0}}
-.sidecol-abs .side-l{{position:absolute}}
-.sidecol-abs .line{{margin:0}}
 .hdr-afloat .hdr-aline{{white-space:nowrap}}
 .hdr-afloat .hdr-heavy{{font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
  -webkit-text-stroke:.05em;font-size:calc(1.12 * var(--fs) * var(--gs))}}

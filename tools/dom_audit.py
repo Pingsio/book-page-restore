@@ -40,7 +40,7 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
  const pnr=pn?pn.getBoundingClientRect():null;
  const pnrX=pnr?[pnr.left-pr.left,pnr.right-pr.left]:null;
  let maxB=0,minT=1e9,maxR=0,fs=new Set();let maxBpn=0;
- sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el,.frame > .cols2,.sidecol-abs").forEach(el=>{
+ sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el,.frame > .cols2").forEach(el=>{
   const r=el.getBoundingClientRect();
   maxB=Math.max(maxB,r.bottom-pr.top);minT=Math.min(minT,r.top-pr.top);
   maxR=Math.max(maxR,r.right-pr.left);
@@ -48,16 +48,13 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
   if(el.classList.contains("cells"))fs.add(getComputedStyle(el).fontSize);
  });
  const fn=sec.querySelector(".fn-zone");
- // 重叠自检：流内文本 + 图版 + 栏流子栏（锚点/印章为合法扫描位覆盖，排除）
+ // 重叠自检：全页可见内容元素（锚点 .anchor 默认 display:none 为溯源层，不参与）
  const els=[];
- sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table:not(.fig-plate)").forEach(el=>{
-   els.push({el,kind:"text",r:el.getBoundingClientRect()});
- });
- sec.querySelectorAll(".frame > .fig-plate").forEach(el=>{
-   els.push({el,kind:"image",r:el.getBoundingClientRect()});
- });
- sec.querySelectorAll(".frame > .cols2 > .vcol,.sidecol-abs").forEach(el=>{
-   els.push({el,kind:"text",r:el.getBoundingClientRect()});
+ sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table:not(.fig-plate),"
+   +".frame > .cols2 > .vcol,.frame > .fig-plate,.cov-el,.hdr-afloat").forEach(el=>{
+   const st0=getComputedStyle(el);if(st0.display==="none"||st0.visibility==="hidden")return;
+   const r=el.getBoundingClientRect();if(r.width<1||r.height<1)return;
+   els.push({el,kind:el.classList.contains("fig-plate")?"image":"text",r});
  });
  const ovs=[];
  for(let a=0;a<els.length;a++)for(let b=a+1;b<els.length;b++){
