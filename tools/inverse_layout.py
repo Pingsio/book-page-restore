@@ -1,4 +1,4 @@
-"""从全册扫描几何逆向标定原书排版规则，并正向校验占位、反查 OCR 异常。
+"""从全册扫描几何逆向标定原书排版规则。
 
 原理：扫描件带倾斜、水平漂移与缩放误差，单页坐标不能当版式标准；
 但同一册书的字格、行距、天头、页码、标题间距在数百页上恒定，
@@ -1275,78 +1275,3 @@ def classify_tier(p: dict, rule: dict) -> str:
           if len(l["text"]) >= 18 and (l["bbox"][2] - l["bbox"][0]) > 0.65 * p["width"]]
     cw = st.median(cl) if cl else rule["char_w_px"]
     return "dense" if abs(cw - rule["dense_cw_scan_px"]) < abs(cw - rule["normal_cw_scan_px"]) else "normal"
-
-
-def audit_layout(pages: list[dict], rule: dict, stats: list[dict]) -> dict:
-    """正向占位校验：按统一规则排完后与原书页码顶比较，偏差反查 OCR 异常。"""
-    usable = rule["safe_content_px"]
-    rows = []
-    for p, s in zip(pages, stats):
-        cls = s["class"]
-        gap = s.get("gap_to_pageno_px", round(usable - s.get("pred_height_px", 0.0), 1))
-        fill = s.get("fill_ratio", round(s.get("pred_height_px", 0.0) / usable, 3)) if usable else 0.0
-        reasons = []
-        if cls == "body" and gap < 0:
-            reasons.append("压页码/越内容区")
-        elif cls == "body" and gap < 8:
-            reasons.append("紧贴页码（8px 内），建议核对原页末行")
-        if cls == "body" and fill < 0.62 and not s.get("natural_end"):
-            reasons.append("正文异常稀疏，疑似漏行/漏OCR或插图页")
-        if cls == "body" and s.get("tier") == "dense" and s.get("page_cw_ratio", 1) > rule["dense_threshold"] / rule["char_w_px"]:
-            reasons.append("档位边界页，需核对OCR行切分")
-        if cls == "body" and s.get("short_line_ratio", 0) > 0.45:
-            reasons.append("短行/碎片行占比过高，疑似OCR误切")
-        # 异常反查证据：把「排不顺」映射回可核对的原生 OCR 线索
-        L = [l for l in p["lines"] if l["channel"] == "ch"]
-        B = [l for l in L if l["block_type"] == "text" and l["text"]
-             and not is_page_number_line(p, l, rule)]
-        bt = collections.Counter(b["type"] for b in p["blocks"])
-        last_chars = len(B[-1]["text"]) if B else 0
-        src_end = any(re.search(r"摘译自|译组|翻译组|整理\)|整理）", l["text"])
-                      for l in L if l["text"])
-        sentence_end = bool(B and re.search(r"[。！？”」]$", B[-1]["text"].strip()))
-        diag = ""
-        if reasons:
-            if "紧贴页码" in "".join(reasons):
-                diag = "密排满页，末行距页码 <8px；核对末行 OCR 字数是否多切/误入噪声行"
-            elif "压页码" in "".join(reasons):
-                diag = "正文行数或附加块超出原书容量：核对是否 OCR 误拆行、标题占位过大或小字误判为正文"
-            elif bt.get("image"):
-                diag = "含原生图片/插图块：正文稀疏属原书插图页，非 OCR 漏行"
-            elif bt.get("table"):
-                diag = "含原生表格块：正文稀疏属原书表格页，非 OCR 漏行"
-            elif src_end or (s.get("natural_end") and s.get("short_line_ratio", 0) < 0.2):
-                diag = "含文章出处/落款或末行自然收束：文章结束页，下半页留白属原书正常"
-            elif sentence_end and len(B) <= 12:
-                diag = "末行以完整句末收束且正文 ≤12 行：疑为编后/文章结束页，可核对原扫描确认无漏行"
-            else:
-                diag = "正文稀疏且无结束信号：重点核对本页是否漏检 OCR 行、块类型错分或插图未建模"
-        rows.append({
-            "page": s["page"], "class": cls, "tier": s.get("tier"),
-            "line_height_px": s.get("line_height_px"),
-            "pred_height_px": s.get("pred_height_px"), "gap_to_pageno_px": gap,
-            "fill_ratio": fill, "ocr_lines": s["ocr_lines"], "ocr_chars": s["ocr_chars"],
-            "anomaly": reasons, "diagnosis": diag,
-            "evidence": {
-                "text_lines": len(B), "last_line_chars": last_chars,
-                "blocks": dict(bt), "natural_end": s.get("natural_end"),
-                "short_line_ratio": s.get("short_line_ratio"),
-                "page_label": s.get("page_label"),
-                "block_reconciled": [l["text"] for l in reconciled_lines(p)],
-            },
-        })
-    body = [r for r in rows if r["class"] == "body"]
-    fills = [r["fill_ratio"] for r in body]
-    return {
-        "rule": {k: v for k, v in rule.items() if k != "evidence"},
-        "evidence": rule["evidence"],
-        "summary": {
-            "body_pages": len(body),
-            "tier_normal": sum(1 for r in body if r["tier"] == "normal"),
-            "tier_dense": sum(1 for r in body if r["tier"] == "dense"),
-            "fill_quantiles": [round(_q(fills, q), 3) for q in (0.05, 0.25, 0.5, 0.75, 0.95)],
-            "overflow_pages": [r["page"] for r in rows if "压页码/越内容区" in r["anomaly"]],
-            "anomaly_pages": [r["page"] for r in rows if r["anomaly"]],
-        },
-        "pages": rows,
-    }

@@ -66,7 +66,7 @@ def main() -> None:
     # 3) 逆向标定 + 渲染 + 守恒校验
     if not a.no_render:
         sh([str(PY), "-I", str(LAB / "tools" / "restore_full_book.py"),
-            "--run-id", rid, "--html-only"])
+            "--run-id", rid])
 
     # 4) DOM 实测验收
     if not (a.no_render or a.no_audit):

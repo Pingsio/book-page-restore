@@ -173,3 +173,17 @@
 4. **方案选择依据**：备选 CSS Grid 并排会把整版图版改入流，牵动全库图页分支、回退风险大，否决；流内栏流与既有诗页同源、零新增坐标系，为当前最优。
 
 **验收**：两册守恒 mismatch 0（第一册 5001 行、第二册 4988 行）、五零审计全过（含全元素重叠）；目视 P1 封面、P21 左栏文+右照片、P44 诗页双栏、P71 图左文右全部通过。
+
+## 12. 移除失效的「异常反查」（2027-01-01）
+
+**用户反馈**：正常页被大量标红，真正有问题的页却标不出来，怀疑该机制本身没写好。
+
+**根因核验（不是实现小 bug，是判据基线失效）**：`inverse_layout.audit_layout()` 用早期「前向占位估算」`pred_height_px` 计算 `gap_to_pageno_px` / `fill_ratio`，再以 `gap < 8px`（紧贴页码）、`fill < 0.62`（稀疏）等阈值判异常。渲染器后来升级为逐题实测空白、流内栏流、块级行距之后，这套估算模型从未同步，与 DOM 实测五零审计完全脱节。实测：第一册 168 页标红 8 页；第二册 169 页标红 87 页，其中 78 页仅因 `gap < 8px`。同期两册 DOM 实测五零全过（含全元素重叠），P1 封面叠字 / P21 / P71 等真实问题均非该清单所报。
+
+**处理（全链路移除，不留残留）**：
+1. `tools/inverse_layout.py`：删除 `audit_layout()` 及全部 `anomaly` / `diagnosis` / `overflow_pages` / `anomaly_pages` 逻辑，`inverse_layout.json` 回归纯标定规则与证据。
+2. `tools/restore_full_book.py`：移除工作台中 `ANOM` 集合、页索引与缩略图卡片红框、筛选「异常反查页」、页内异常警告条、概览统计与文案、`AUDIT` 打印；验收唯一权威为 `full_book_check.json` 守恒 + `dom_audit.py` 的 Chrome DOM 实测。
+3. 顺手修复 `tools/run_volume.py` 第 3 步残留的 `--html-only`（会让新册工作台缺原书页图），改为完整渲染。
+4. `README.md` 同步删除相关描述；历史 WORKLOG 条目保留原样作为过程记录。
+
+**验收**：两册完整重渲染 + DOM 审计。第一册 5001 行 / 101427 字，第二册 4988 行 / 99160 字，均 mismatch 0；两册五零全过（越纸/压页码/脚注压页码/正文撞脚注/元素重叠均为 0）；`notes/full_book_img` 168、`notes/O_1975_2_bc8e7510/full_book_img` 169；工作台与 `inverse_layout.json` 中 `anom` / `异常反查` 零残留。

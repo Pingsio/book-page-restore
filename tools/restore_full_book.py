@@ -27,7 +27,6 @@ from lab_common import LAB  # noqa: E402
 from inverse_layout import (  # noqa: E402
     TOC_LEADER_RE,
     _page_class as page_class,
-    audit_layout,
     classify_tier,
     cover_slots,
     inverse_calibrate,
@@ -2051,7 +2050,8 @@ def main() -> None:
         "mismatch": sum(1 for s in stats if s["ocr_lines"] != s["restored_lines"]
                         or s["ocr_chars"] != s["restored_chars"]),
     }
-    audit = audit_layout(PAGES, rule, stats)
+    inverse_report = {"rule": {k: v for k, v in rule.items() if k != "evidence"},
+                      "evidence": rule["evidence"]}
     doc = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>{TITLE} · 全册页级 1:1 对照工作台</title>
 <style>
 @font-face{{font-family:FandolSongBold;src:url("_fonts/FandolSong-Bold.otf") format("opentype")}}
@@ -2089,7 +2089,6 @@ button:disabled{{opacity:.4;cursor:not-allowed}}
 .idx{{border:1px solid #e2e8f0;background:#fff;border-radius:4px;padding:3px 0;text-align:center;font-size:11px;cursor:pointer}}
 .idx.cover{{background:#fef3c7;border-color:#fde68a}} .idx.toc{{background:#e0e7ff;border-color:#c7d2fe}}
 .idx.metadata{{background:#f1f5f9}} .idx.back-matter{{background:#f3e8ff}}
-.idx.anom{{border-color:#dc2626;box-shadow:inset 0 0 0 1px #fca5a5}}
 .idx.on{{background:#1d4ed8!important;color:#fff!important;border-color:#1d4ed8!important}}
 .legend{{font-size:11px;color:#64748b;display:flex;gap:10px;flex-wrap:wrap}}
 .main{{width:100%;padding:14px 18px 40px;overflow-x:auto}}
@@ -2264,7 +2263,6 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
  box-shadow:0 1px 3px rgba(15,23,42,.06);transition:border-color .12s,box-shadow .12s}}
 .ovcard:hover{{border-color:#2563eb;box-shadow:0 3px 12px rgba(37,99,235,.22)}}
 .ovcard.on{{border-color:#1d4ed8;box-shadow:0 0 0 2px #93c5fd}}
-.ovcard.anom{{border-color:#dc2626;box-shadow:inset 0 0 0 1px #fca5a5}}
 .ovcard.hidden{{display:none}}
 .ovmeta{{display:flex;align-items:baseline;gap:6px;font-size:11px;color:#334155;margin-bottom:5px;white-space:nowrap;overflow:hidden}}
 .ovmeta .ovp{{font-weight:700;color:#0f172a;font-size:12px}}
@@ -2272,7 +2270,6 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
 .ovmeta .ovtag.dense{{background:#ecfeff;color:#0e7490}}
 .ovmeta .ovtag.title{{background:#fff7ed;color:#c2410c}}
 .ovmeta .ovtag.other{{background:#f3e8ff;color:#7e22ce}}
-.ovmeta .ovwarn{{color:#dc2626;font-weight:600;font-size:10px}}
 .ovmeta .ovfill{{margin-left:auto;color:#64748b;font-size:10px;font-family:Consolas,monospace}}
 .ovpair{{display:flex;gap:8px;justify-content:center;align-items:flex-start}}
 .ovcol{{flex:0 0 auto}}
@@ -2283,12 +2280,11 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
 .ovnote{{display:flex;gap:4px;flex-wrap:wrap;margin-top:5px;font-size:9.5px;color:#64748b;min-height:13px}}
 .ovnote span{{background:#f1f5f9;border-radius:3px;padding:0 4px}}
 .ovnote .b{{background:#dbeafe;color:#1d4ed8}}
-.ovnote .w{{background:#fee2e2;color:#b91c1c}}
 #toast{{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;
  padding:7px 14px;border-radius:6px;font-size:12px;display:none;z-index:60}}
 </style></head><body data-view="both">
 <header><div class="htop"><div style="min-width:0"><h1>{TITLE} · 全册 {N_PAGES} 页 1:1 确定性还原对照</h1>
-<div class="sub">MinerU standard 全功能原生 middle_json（Layout/VLM/OCR/Table/MFR/seal 全开）+ 同套 PP-OCRv6 ch/seal 行级输出；扫描后零新增模型、零纠错、零剔噪；版心/字号/行距/标题/脚注/页码由全册扫描几何逆向标定一次、正向生成，排不顺的页进入 OCR 异常反查清单；扫描坐标仅用于溯源锚点。</div></div>
+<div class="sub">MinerU standard 全功能原生 middle_json（Layout/VLM/OCR/Table/MFR/seal 全开）+ 同套 PP-OCRv6 ch/seal 行级输出；扫描后零新增模型、零纠错、零剔噪；版心/字号/行距/标题/脚注/页码由全册扫描几何逆向标定一次、正向生成；扫描坐标仅用于溯源锚点。</div></div>
 <span class="lbl" id="pageInd">1 / {len(stats)}</span></div>
 <div class="bar">
 <button id="prev" title="← 或 Home 上一页">← 上一页</button><button id="next" title="→ 或 End 下一页">下一页 →</button>
@@ -2305,7 +2301,7 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
 </div>
 <div class="metrics" id="metrics"></div>
 <div id="drawer"><div class="legend"><b>全册页索引（按 PDF 页序）</b>
-<span>封面：黄</span><span>目录：紫蓝</span><span>元数据：灰</span><span>封底/杂页：浅紫</span><span>正文：白</span><span style="color:#dc2626">红框：排版/疑似 OCR 异常</span>
+<span>封面：黄</span><span>目录：紫蓝</span><span>元数据：灰</span><span>封底/杂页：浅紫</span><span>正文：白</span>
 <span style="margin-left:auto">快捷键：← → 翻页 · G 全册缩略图 · A 锚点 · C 复制 · Esc 关闭弹窗/清除高亮</span></div><div class="idxgrid" id="idxgrid"></div></div>
 </header>
 <div class="main">{''.join(pages_html)}</div>
@@ -2318,7 +2314,7 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
 <div class="ovhead"><b>全册多页缩略图总览 · 逐页双版等比例对照</b>
 <span class="lbl" id="ovStat"></span>
 <div class="ovtools">
-<select id="ovFilter" aria-label="筛选页面"><option value="all">全部页</option><option value="anom">异常反查页</option>
+<select id="ovFilter" aria-label="筛选页面"><option value="all">全部页</option>
 <option value="title">文章起始大标题页</option><option value="ptitle">含文中标题页</option>
 <option value="dense">密排档页</option><option value="table">含表格页</option><option value="footnote">含脚注页</option>
 <option value="reconciled">原生块补行页</option><option value="other">非正文页</option></select>
@@ -2332,7 +2328,6 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
 const STATS={json.dumps(stats,ensure_ascii=False)};
 const RULE={json.dumps(rule,ensure_ascii=False)};
 const TOTALS={json.dumps(totals,ensure_ascii=False)};
-const ANOM=new Set({json.dumps(audit["summary"]["anomaly_pages"])});
 const FONTS={json.dumps(FONT_PRESETS,ensure_ascii=False)};
 const DEF_FK={json.dumps(DEFAULT_FONT_KEY)},DEF_FW={json.dumps(DEFAULT_FONT_WEIGHT)};
 const HI_W={HI_WIDTH};
@@ -2340,7 +2335,7 @@ const $=id=>document.getElementById(id);
 let cur=0,curFont=FONTS.find(f=>f.key===DEF_FK)||FONTS[0],lastQuads=[];
 FONTS.forEach(f=>{{const o=document.createElement('option');o.value=f.key;o.textContent=f.label;$('fontSel').appendChild(o);}});
 $('fontSel').value=curFont.key;
-$('idxgrid').innerHTML=STATS.map(s=>`<button class="idx ${{s.class}}${{ANOM.has(s.page)?' anom':''}}" data-go="${{s.idx}}" title="PDF 第 ${{s.page}} 页 · ${{s.class}} · ${{s.tier}} · 填充 ${{Math.round(s.fill_ratio*100)}}% · ${{s.ocr_chars}} 字${{ANOM.has(s.page)?' · 疑似OCR/版面异常':''}}">${{s.page}}</button>`).join('');
+$('idxgrid').innerHTML=STATS.map(s=>`<button class="idx ${{s.class}}" data-go="${{s.idx}}" title="PDF 第 ${{s.page}} 页 · ${{s.class}} · ${{s.tier}} · 填充 ${{Math.round(s.fill_ratio*100)}}% · ${{s.ocr_chars}} 字">${{s.page}}</button>`).join('');
 function fontDesc(){{const w=$('weightSel').value||curFont.weight;return curFont.short+' · '+w+'（'+curFont.src+'）';}}
 function esc(s){{return String(s).replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}})[c]);}}
 function glyphVal(){{return +(document.documentElement.style.getPropertyValue('--gs')||RULE.glyph_scale||1);}}
@@ -2417,7 +2412,6 @@ function updateMetrics(){{
   `${{s.pn_label_recovered?' · 页码标签由几何恢复':''}}</span>`+
   `${{s.block_reconciled.length?`<span class="chip">行级 OCR 漏检 · 原生块补行 ${{s.block_reconciled.join('、')}}</span>`:''}}`+
   `<span class="chip">${{fontDesc()}} · 字形 ×${{glyphVal().toFixed(3)}} · 天头 ${{RULE.frame_top_px}}px · 页码顶 ${{RULE.pageno_top_px}}px · 框宽 ${{RULE.frame_width_px}}px</span>`+
-  (ANOM.has(s.page)?`<span class="warn">⚠ 按统一规则排版异常：疑似 OCR 漏行/误切/插图页</span>`:'')+
   `<span class="chip">全册 ${{TOTALS.pages}} 页 / ${{TOTALS.ocr_lines}} 行 / ${{TOTALS.ocr_chars}} 字 / mismatch ${{TOTALS.mismatch}}</span>`;
 }}
 function show(i,noScroll){{
@@ -2514,7 +2508,6 @@ const ovBuilt=new Set();
 function ovFilterMatch(s){{
  const f=$('ovFilter').value;
  if(f==='all')return true;
- if(f==='anom')return ANOM.has(s.page);
  if(f==='title')return s.class==='body'&&s.has_doc_title;
  if(f==='ptitle')return s.class==='body'&&s.ptitles>0;
  if(f==='dense')return s.class==='body'&&s.tier==='dense';
@@ -2535,10 +2528,9 @@ function buildOvCards(){{
   if(s.table_blocks)notes.push(`<span>表格×${{s.table_blocks}}</span>`);
   if(s.footnote_lines)notes.push(`<span>脚注×${{s.footnote_lines}}</span>`);
   if(s.block_reconciled.length)notes.push(`<span class="b">块补行 ${{esc(s.block_reconciled.join('、'))}}</span>`);
-  if(ANOM.has(s.page))notes.push('<span class="w">⚠ 异常反查</span>');
-  return `<div class="ovcard ${{ANOM.has(s.page)?'anom':''}} ${{i===cur?'on':''}}" data-i="${{i}}" data-p="${{s.page}}">`+
+  return `<div class="ovcard ${{i===cur?'on':''}}" data-i="${{i}}" data-p="${{s.page}}">`+
    `<div class="ovmeta"><span class="ovp">${{s.page}}</span><span>${{s.page_label||'—'}}</span>`+
-   tags.join('')+(ANOM.has(s.page)?'<span class="ovwarn">⚠</span>':'')+
+   tags.join('')+
    `<span class="ovfill">${{s.body_font_px}}/${{s.line_height_px}}px · ${{Math.round(s.fill_ratio*100)}}%</span></div>`+
    `<div class="ovpair">`+
    `<div class="ovcol"><div class="ovcap">原扫描</div><div class="ovthumb ovscan" data-s="${{esc(s.img)}}"></div></div>`+
@@ -2593,7 +2585,7 @@ function ovApplyFilter(){{
   c.classList.toggle('hidden',!ok);
   if(ok)shown++;
  }});
- $('ovStat').textContent=`显示 ${{shown}} / ${{STATS.length}} 页 · 异常反查 ${{ANOM.size}} · 块补行 ${{TOTALS.block_reconciled_lines}} · 点击卡片直达该页`;
+ $('ovStat').textContent=`显示 ${{shown}} / ${{STATS.length}} 页 · 块补行 ${{TOTALS.block_reconciled_lines}} · 点击卡片直达该页`;
  ovObserve();
 }}
 function ovMarkCurrent(){{
@@ -2632,7 +2624,7 @@ show(q?Math.max(0,Math.min(STATS.length-1,+q-1)):0,true);
     OUT_CHECK.write_text(json.dumps({"rule": rule, "totals": totals,
                                      "pdf": FULL["pdf"], "sha256": FULL["sha256"],
                                      "pages": stats}, ensure_ascii=False, indent=2), encoding="utf-8")
-    OUT_INVERSE.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_INVERSE.write_text(json.dumps(inverse_report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("RULE", json.dumps({k: rule[k] for k in
                               ["normal_cw_scan_px", "normal_chars_per_line", "normal_font_px", "normal_line_height_px",
                                "dense_cw_scan_px", "dense_chars_per_line", "dense_font_px", "dense_line_height_px",
@@ -2649,7 +2641,6 @@ show(q?Math.max(0,Math.min(STATS.length-1,+q-1)):0,true);
                                "toc_source_indent_px", "toc_heading_pitch_px",
                                "toc_dot_pitch_px", "toc_dot_width_px", "toc_dot_dy_px",
                                "pageno_even_pdf_left", "pageno_odd_pdf_left"]}, ensure_ascii=False))
-    print("AUDIT", json.dumps(audit["summary"], ensure_ascii=False))
     print("TOTALS", json.dumps(totals, ensure_ascii=False))
     bad = [s["page"] for s in stats if s["ocr_lines"] != s["restored_lines"]
            or s["ocr_chars"] != s["restored_chars"]]
