@@ -1094,6 +1094,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         return f'<div class="line cells {" ".join(cls)}" {meta}{style}>{txt}</div>'
 
     flow, footnotes, anchors, table_blocks = [], [], [], []
+    side_layer: list[str] = []  # sidecol 旁栏（纸面绝对定位层，不计守恒锚点数）
     table_html_chars = 0
     flow_lines = flow_chars = table_lines = table_chars = pageno_lines = pageno_chars = anchor_chars = 0
     toc_h = 0.0
@@ -1219,7 +1220,14 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         xs = sorted(l["bbox"][0] for l in _tlines)
         _lo, _hi, _low = _two_means(xs)
         if _hi - _lo > 1.5 * cw_raw and 4 <= len(_low) <= len(xs) - 4:
-            page_special = {"mode": "verse2col", "cut": sorted(xs)[len(_low)]}
+            _cut = sorted(xs)[len(_low)]
+            _lft = [l for l in _tlines if l["bbox"][0] < _cut]
+            _rgt = [l for l in _tlines if l["bbox"][0] >= _cut]
+            # 真双栏必须有栏间沟：左栏右缘中位数止于右栏起点之前。
+            # 首行缩进与正栏共右缘、x 区间全面交叉，不构成第二栏（P21 教训）；
+            # 真诗页两栏仅有个别长行越界（P44 左簇交叉 8%，中位数通过）
+            if _lft and _rgt and st.median([l["bbox"][2] for l in _lft]) < min(l["bbox"][0] for l in _rgt):
+                page_special = {"mode": "verse2col", "cut": _cut}
     if page_special is None and _plate_imgs:
         _img = _plate_imgs[0]
         ix0, iy0, ix1, iy1 = _img["bbox_px"]
@@ -1232,10 +1240,14 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                     max(l["bbox"][2] for l in ls), max(l["bbox"][3] for l in ls))
         _side = [b for b in blocks if b["type"] in ("text", "paragraph_title")
                  and (lambda r: r[3] > iy0 and r[1] < iy1
-                      and (r[2] < ix0 - 0.5 * cw_raw or r[0] > ix1 + 0.5 * cw_raw))(_blk_rng(b))]
+                      and (r[2] < ix0 - 0.1 * cw_raw or r[0] > ix1 + 0.1 * cw_raw))(_blk_rng(b))]
         _side_txt = [b for b in _side if b["type"] == "text"]
-        if len(_side_txt) >= 3 and len(_side_txt) == len(_pt_blocks):
-            page_special = {"mode": "sidecol", "img": _img}
+        _side_n = sum(1 for b in _side
+                      for l in block_lines.get((b["type"], b.get("index")), []) if l["text"].strip())
+        if _side_txt and (len(_side_txt) == len(_pt_blocks) or _side_n >= 6):
+            # 旁图文字栏：与图版横向分离的块（缓冲 0.1cw 仅容扫描噪动）。整页旁栏
+            # （全部文字块在旁）与图上/下方带通栏块的页（P71）同属一类，通栏块留流
+            page_special = {"mode": "sidecol", "img": _img, "side_ids": [id(b) for b in _side]}
 
     def _render_vcol(col_lines: list[dict], pitch: float, fs: float,
                      bold_ids: set[int] | None = None) -> tuple[str, float]:
@@ -1285,23 +1297,34 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             col_b, _tb = _render_vcol(_right, _pitch, body_fs, bold_ids=_pt_line_ids)
             _bot = max((max(l["bbox"][3] for l in c) for c in (_left, _right) if c), default=0)
             special_h = (_bot - min(l["bbox"][1] for l in _mlines)) * SCALE + _pitch
-            special_html = f'<div class="cols2" data-h="{special_h:.1f}">{col_a}{col_b}</div>'
-        else:  # sidecol：窄栏文本容器 + fig-plate 图版
+            special_html = (f'<div class="cols2" data-h="{special_h:.1f}" '
+                            f'style="height:{special_h:.1f}px">{col_a}{col_b}</div>')
+        else:  # sidecol：旁图文字按扫描位逐行绝对定位（纸面层，与 fig-plate 同基准），
+            # 图上/下方通栏块留在正文流；旁栏行计入正文桶，side_layer 不占守恒锚点数
+            for b in blocks:
+                if id(b) in page_special.get("side_ids", ()):
+                    special_member_ids.add(id(b))
             _mlines = [l for b in blocks if id(b) in special_member_ids
-                       for l in block_lines.get((b["type"], b.get("index")), [])]
+                       for l in block_lines.get((b["type"], b.get("index")), [])
+                       if id(l) not in pn_ids and l["text"].strip()]
             _cws = [(l["bbox"][2] - l["bbox"][0]) / len(l["text"]) for l in _mlines if len(l["text"]) >= 6]
             _fs = body_fs
             if len(_cws) >= 3:
                 bcw = st.median(_cws)
                 if abs(bcw - rule["dense_cw_scan_px"]) < abs(bcw - rule["normal_cw_scan_px"]):
                     _fs = rule["dense_font_px"]
-            _ys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in _mlines if l["text"].strip())
-            _g = [b2 - a2 for a2, b2 in zip(_ys, _ys[1:]) if 40 < b2 - a2 < 140]
-            _pitch = round(st.median(_g) * SCALE, 2) if len(_g) >= 4 else body_lh
-            col, _top = _render_vcol(_mlines, _pitch, _fs)
-            _bot = max(l["bbox"][3] for l in _mlines)
-            special_h = (_bot - min(l["bbox"][1] for l in _mlines)) * SCALE + _pitch
-            special_html = f'<div class="cols2" data-h="{special_h:.1f}">{col}</div>'
+            _pt_ids = {id(l) for b in blocks if b["type"] == "paragraph_title"
+                       and id(b) in special_member_ids
+                       for l in block_lines.get(("paragraph_title", b.get("index")), [])}
+            _parts = []
+            for l in sorted(_mlines, key=lambda x: (x["bbox"][1], x["bbox"][0])):
+                _tgt = max(4.0, (l["bbox"][2] - l["bbox"][0]) * SCALE / max(1, len(l["text"])))
+                _cells = emit_cells(l, ["ptv"] if id(l) in _pt_ids else ["verse"],
+                                    _fs, _tgt, fill=False, pad_px=0.0, lh=body_lh)
+                _parts.append(f'<div class="side-l" style="left:{l["bbox"][0] * SCALE:.1f}px;'
+                              f'top:{l["bbox"][1] * SCALE:.1f}px">{_cells}</div>')
+            side_layer.append(f'<div class="sidecol-abs">{"".join(_parts)}</div>')
+            special_html = ""  # 旁栏不占正文流
         for b in blocks:
             if id(b) in special_member_ids:
                 for l in block_lines.get((b["type"], b.get("index")), []):
@@ -1665,9 +1688,10 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 flow_lines += len(g)
                 flow_chars += sum(len(l["text"]) for l in g)
             continue
-        if page_special is not None and bt == "text":
+        if page_special is not None and bt == "text" and id(b) in special_member_ids:
             if not special_emitted:
-                flow.append(special_html)
+                if special_html:
+                    flow.append(special_html)
                 flow_lines += sum(1 for bb in blocks if id(bb) in special_member_ids
                                   for l in block_lines.get((bb["type"], bb.get("index")), []))
                 flow_chars += sum(len(l["text"]) for bb in blocks if id(bb) in special_member_ids
@@ -1796,7 +1820,8 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
 
     frame_cls = f"frame cls-{cls}"
     fn_html = f'<div class="fn-zone">{"".join(footnotes)}</div>' if footnotes else ""
-    body = f'<div class="{frame_cls}">{"".join(flow)}{fn_html}</div>{pn_html}{"".join(anchors)}'
+    body = (f'<div class="{frame_cls}">{"".join(flow)}{fn_html}</div>{pn_html}'
+            f'{"".join(anchors)}{"".join(side_layer)}')
 
     # 正向占位校验：按全书统一规则累算内容高度，与原书页码顶比较
     pred_h, ptitles = 0.0, 0
@@ -2158,6 +2183,9 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .fig-vtitle{{position:absolute;display:block;white-space:nowrap;transform:rotate(-90deg);transform-origin:left top;text-align:left;font-weight:400;color:#111}}
 .hdr-wrap{{flex:0 0 auto;display:flex;justify-content:flex-start;margin:0 0 .85em}}
 .hdr-afloat{{position:absolute;font-weight:var(--fw);color:#111}}
+.sidecol-abs{{position:absolute;left:0;top:0}}
+.sidecol-abs .side-l{{position:absolute}}
+.sidecol-abs .line{{margin:0}}
 .hdr-afloat .hdr-aline{{white-space:nowrap}}
 .hdr-afloat .hdr-heavy{{font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
  -webkit-text-stroke:.05em;font-size:calc(1.12 * var(--fs) * var(--gs))}}

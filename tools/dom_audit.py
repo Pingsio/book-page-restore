@@ -40,7 +40,7 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
  const pnr=pn?pn.getBoundingClientRect():null;
  const pnrX=pnr?[pnr.left-pr.left,pnr.right-pr.left]:null;
  let maxB=0,minT=1e9,maxR=0,fs=new Set();let maxBpn=0;
- sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el,.frame > .cols2").forEach(el=>{
+ sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el,.frame > .cols2,.sidecol-abs").forEach(el=>{
   const r=el.getBoundingClientRect();
   maxB=Math.max(maxB,r.bottom-pr.top);minT=Math.min(minT,r.top-pr.top);
   maxR=Math.max(maxR,r.right-pr.left);
@@ -48,13 +48,36 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
   if(el.classList.contains("cells"))fs.add(getComputedStyle(el).fontSize);
  });
  const fn=sec.querySelector(".fn-zone");
+ // 重叠自检：流内文本 + 图版 + 栏流子栏（锚点/印章为合法扫描位覆盖，排除）
+ const els=[];
+ sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table:not(.fig-plate)").forEach(el=>{
+   els.push({el,kind:"text",r:el.getBoundingClientRect()});
+ });
+ sec.querySelectorAll(".frame > .fig-plate").forEach(el=>{
+   els.push({el,kind:"image",r:el.getBoundingClientRect()});
+ });
+ sec.querySelectorAll(".frame > .cols2 > .vcol,.sidecol-abs").forEach(el=>{
+   els.push({el,kind:"text",r:el.getBoundingClientRect()});
+ });
+ const ovs=[];
+ for(let a=0;a<els.length;a++)for(let b=a+1;b<els.length;b++){
+   const A=els[a],B=els[b];
+   if(A.el.contains(B.el)||B.el.contains(A.el))continue;
+   const ia=Math.max(0,Math.min(A.r.right,B.r.right)-Math.max(A.r.left,B.r.left));
+   const ib=Math.max(0,Math.min(A.r.bottom,B.r.bottom)-Math.max(A.r.top,B.r.top));
+   if(ia<=3||ib<=3)continue;
+   const area=ia*ib,minA=Math.min(A.r.width*A.r.height,B.r.width*B.r.height);
+   const thr=(A.kind==="image"||B.kind==="image")?0.05:0.20;
+   if(area>thr*minA)ovs.push({a:A.kind,b:B.kind,ia:+ia.toFixed(0),ib:+ib.toFixed(1),frac:+(area/minA).toFixed(2)});
+ }
  out.push({p:i+1,H:+(pr.height).toFixed(1),
   top:minT<1e8?+minT.toFixed(1):0,bottom:+maxB.toFixed(1),pnBottom:+maxBpn.toFixed(1),pnX:pnrX,
   fnTop:fn?+(fn.getBoundingClientRect().top-pr.top).toFixed(1):null,
   fnBot:fn?+(fn.getBoundingClientRect().bottom-pr.top).toFixed(1):null,
   pnTop:pnr?+(pnr.top-pr.top).toFixed(1):null,
   contentRight:+maxR.toFixed(1),
-  cellFontSizes:[...fs]});
+  cellFontSizes:[...fs],
+  overlaps:ovs.slice(0,12),ovN:ovs.length});
 });
 document.body.insertAdjacentHTML("beforeend","<pre id=AUDIT>"+JSON.stringify(out)+"</pre>");
 });
@@ -104,14 +127,18 @@ def main() -> None:
                      "ocr_lines": s0["ocr_lines"], "ocr_chars": s0["ocr_chars"],
                      "fill_ratio": fill, "gap_to_pageno_px": round(pn_top - r["bottom"], 1),
                      "problems": [k for k, v in [("越纸", over_paper), ("压页码", over_pageno),
-                                                 ("脚注压页码", fn_over_pageno), ("正文撞脚注", fn_overlap)]
+                                                 ("脚注压页码", fn_over_pageno), ("正文撞脚注", fn_overlap),
+                                                 ("元素重叠", r.get("ovN", 0) > 0)]
                                   if v]})
     body = [r for r in rows if r["class"] == "body"]
     fills = [r["fill_ratio"] for r in body]
     summary = {
         "pages": len(rows), "body_pages": len(body),
         "problems": {k: [r["p"] for r in rows if k in r["problems"]]
-                     for k in ("越纸", "压页码", "脚注压页码", "正文撞脚注")},
+                     for k in ("越纸", "压页码", "脚注压页码", "正文撞脚注", "元素重叠")},
+        "overlap_worst": [(r["p"], r["overlaps"][0]) for r in
+                          sorted([r for r in rows if r.get("ovN")],
+                                 key=lambda x: -x["ovN"])[:12]],
         "fill_quantiles": [round(st.quantiles(fills, n=21)[i], 3) for i in (0, 2, 5, 10, 15, 18, 19)],
         "font_size_combos": {",".join(k): v for k, v in
                              __import__("collections").Counter(
