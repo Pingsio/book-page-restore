@@ -16,9 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab_common import LAB, RUNTIME  # noqa: E402
 
 CHROME = os.environ.get("PAGE_RESTORE_CHROME") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-HTML = LAB / "notes" / "full_book_compare.html"
 TMP = RUNTIME / "tmp"
-OUT = LAB / "analysis" / "dom_layout_audit.json"
+
+
+def book_paths(book: str | None) -> tuple[Path, Path, Path]:
+    """按册号返回 (html, check_json, out_json)；默认第一册沿用历史根目录。"""
+    lab = LAB
+    if not book or book == "O_1975_1_8dd9a93f":
+        return (lab / "notes" / "full_book_compare.html",
+                lab / "analysis" / "full_book_check.json",
+                lab / "analysis" / "dom_layout_audit.json")
+    return (lab / "notes" / book / "full_book_compare.html",
+            lab / "analysis" / book / "full_book_check.json",
+            lab / "analysis" / book / "dom_layout_audit.json")
 
 INJECT = r"""
 <script>window.addEventListener("load",()=>{
@@ -28,16 +38,18 @@ document.querySelectorAll("section.pg").forEach((sec,i)=>{
  const pr=paper.getBoundingClientRect();
  const pn=sec.querySelector(".pageno");
  const pnr=pn?pn.getBoundingClientRect():null;
- let maxB=0,minT=1e9,maxR=0,fs=new Set();
- sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el").forEach(el=>{
+ const pnrX=pnr?[pnr.left-pr.left,pnr.right-pr.left]:null;
+ let maxB=0,minT=1e9,maxR=0,fs=new Set();let maxBpn=0;
+ sec.querySelectorAll(".frame > .line,.frame > .toc-row,.frame > .toc-box,.frame > .native-table,.frame > .cov-el,.frame > .cols2").forEach(el=>{
   const r=el.getBoundingClientRect();
   maxB=Math.max(maxB,r.bottom-pr.top);minT=Math.min(minT,r.top-pr.top);
   maxR=Math.max(maxR,r.right-pr.left);
+  if(pnr && r.right-pr.left>pnr.left-pr.left && r.left-pr.left<pnr.right-pr.left) maxBpn=Math.max(maxBpn,r.bottom-pr.top);
   if(el.classList.contains("cells"))fs.add(getComputedStyle(el).fontSize);
  });
  const fn=sec.querySelector(".fn-zone");
  out.push({p:i+1,H:+(pr.height).toFixed(1),
-  top:minT<1e8?+minT.toFixed(1):0,bottom:+maxB.toFixed(1),
+  top:minT<1e8?+minT.toFixed(1):0,bottom:+maxB.toFixed(1),pnBottom:+maxBpn.toFixed(1),pnX:pnrX,
   fnTop:fn?+(fn.getBoundingClientRect().top-pr.top).toFixed(1):null,
   fnBot:fn?+(fn.getBoundingClientRect().bottom-pr.top).toFixed(1):null,
   pnTop:pnr?+(pnr.top-pr.top).toFixed(1):null,
@@ -51,9 +63,15 @@ document.body.insertAdjacentHTML("beforeend","<pre id=AUDIT>"+JSON.stringify(out
 
 
 def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser(description="全册 DOM 实测验收")
+    ap.add_argument("--book", default=None, help="册号（exp_overnight/<run_id>），默认第一册")
+    args = ap.parse_args()
+    HTML, CHECK, OUT = book_paths(args.book)
     TMP.mkdir(parents=True, exist_ok=True)
+    base_dir = HTML.parent.as_uri().rstrip("/") + "/"
     s = HTML.read_text(encoding="utf-8")
-    s = s.replace("<head>", '<head><base href="file:///E:/F/_lab/notes/">', 1)
+    s = s.replace("<head>", f'<head><base href="{base_dir}">', 1)
     s = s.replace("</style>", ".pg{display:grid !important}</style>", 1)
     s = s.replace("</body>", INJECT + "</body>", 1)
     probe = TMP / "wb_dom_audit.html"
@@ -66,7 +84,7 @@ def main() -> None:
         raise RuntimeError("DOM audit payload missing")
     raw = json.loads(m.group(1).replace("&quot;", '"').replace("&amp;", "&"))
 
-    check = json.loads((LAB / "analysis" / "full_book_check.json").read_text(encoding="utf-8"))
+    check = json.loads(CHECK.read_text(encoding="utf-8"))
     # DOM 与标定分别处于缩放/原尺度；取同一坐标系内的实测天头与页码顶
     pn_dom = st.median([r["pnTop"] for r in raw if r["pnTop"] is not None])
     tops = [r["top"] for r, s0 in zip(raw, check["pages"])
@@ -77,7 +95,8 @@ def main() -> None:
     rows = []
     for r, s0 in zip(raw, check["pages"]):
         over_paper = max(r["bottom"], r["fnBot"] or 0) > r["H"] + 1
-        over_pageno = r["pnTop"] is not None and pn_top > 0 and r["bottom"] > pn_top + 1
+        # 压页码 = 与页码矩形水平重叠的元素越过页码顶（整版图贴在页码旁边不算）
+        over_pageno = (r["pnTop"] is not None and pn_top > 0 and r.get("pnBottom", 0) > pn_top + 1)
         fn_over_pageno = r["fnBot"] is not None and pn_top > 0 and r["fnBot"] > pn_top + 1
         fn_overlap = r["fnTop"] is not None and r["fnTop"] < r["bottom"] - 1
         fill = round((r["bottom"] - top) / (pn_top - top), 3) if pn_top > top else 0.0

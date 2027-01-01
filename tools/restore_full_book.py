@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import html
 import json
@@ -35,21 +36,66 @@ from inverse_layout import (  # noqa: E402
     parse_toc,
     reconcile_block_lines,
     reconciled_lines,
+    _two_means,
+    scale_for_pages,
+    set_scale as il_set_scale,
 )
 
-RUN_ID = "O_1975_1_8dd9a93f"
+# ---------- 按册配置：默认第一册（历史路径兼容），其他册写到独立子目录 ----------
+LEGACY_RUN_ID = "O_1975_1_8dd9a93f"   # 第一册：沿用 notes/ 与 analysis/ 根目录（历史工作台/快照路径不变）
+RUN_ID = LEGACY_RUN_ID
+TITLE = "摘译·外国哲学历史经济 1975第1期（总第一期）"  # 由 main() configure() 按命令行/数据源覆盖
 DATA = LAB / "exp_overnight" / RUN_ID / "full_ocr.json"
 OUT_DIR = LAB / "notes"
 IMG_DIR = OUT_DIR / "full_book_img"
 HI_DIR = OUT_DIR / "full_book_hi"
 FIG_DIR = OUT_DIR / "full_book_fig"
-IMG_DIR.mkdir(parents=True, exist_ok=True)
-HI_DIR.mkdir(parents=True, exist_ok=True)
-FIG_DIR.mkdir(parents=True, exist_ok=True)
 HI_WIDTH = 1600  # 原件高清放大视图宽度（仅弹窗按需加载，不进入并排对照）
 OUT_HTML = OUT_DIR / "full_book_compare.html"
 OUT_CHECK = LAB / "analysis" / "full_book_check.json"
 OUT_INVERSE = LAB / "analysis" / "inverse_layout.json"
+
+
+def _derive_title(pdf_rel: str) -> str:
+    """从 PDF 相对路径推导册标题：顶层系列名 + 主文件名（去掉编者/网站后缀）。"""
+    stem = Path(pdf_rel).stem
+    stem = re.sub(r"\s*[([].*?[)]]\s*", " ", stem)
+    parts = [x for x in re.split(r"/", pdf_rel) if x][:-1]
+    return (parts[0] + "·" + re.sub(r"\s{2,}", " ", stem).strip()) if parts else stem.strip()
+
+
+def configure(run_id: str, title: str | None = None) -> None:
+    """按册号设置全部输入/输出路径（一次调用，全局生效；多册互不覆盖）。"""
+    global RUN_ID, TITLE, DATA, OUT_DIR, IMG_DIR, HI_DIR, FIG_DIR, OUT_HTML, OUT_CHECK, OUT_INVERSE
+    RUN_ID = run_id
+    DATA = LAB / "exp_overnight" / run_id / "full_ocr.json"
+    if not DATA.is_file():
+        raise SystemExit(f"[run {run_id}] full_ocr.json 不存在：{DATA}（先跑 overnight_precompute + extract_full_ocr_batch）")
+    if title:
+        TITLE = title
+    elif RUN_ID != LEGACY_RUN_ID:
+        full = json.loads(DATA.read_text(encoding="utf-8"))
+        TITLE = _derive_title(str(full.get("pdf") or run_id))
+    if run_id == LEGACY_RUN_ID:
+        OUT_DIR = LAB / "notes"
+        OUT_CHECK = LAB / "analysis" / "full_book_check.json"
+        OUT_INVERSE = LAB / "analysis" / "inverse_layout.json"
+    else:
+        OUT_DIR = LAB / "notes" / run_id
+        OUT_CHECK = LAB / "analysis" / run_id / "full_book_check.json"
+        OUT_INVERSE = LAB / "analysis" / run_id / "inverse_layout.json"
+    IMG_DIR = OUT_DIR / "full_book_img"
+    HI_DIR = OUT_DIR / "full_book_hi"
+    FIG_DIR = OUT_DIR / "full_book_fig"
+    OUT_HTML = OUT_DIR / "full_book_compare.html"
+    for d in (IMG_DIR, HI_DIR, FIG_DIR, OUT_CHECK.parent):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def set_scale(v: float) -> None:
+    """设本册视图尺度（与 inverse_layout 标定同值；由 main() 按扫描页宽推导）。"""
+    global SCALE
+    SCALE = float(v)
 
 SCALE = 0.218  # 3604×5294 高分辨率扫描 → 786×1154 视图，与 10 页基线册 784×1152 同尺度
 
@@ -947,6 +993,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
     table_cap: dict[int, list[dict]] = collections.defaultdict(list)
     fig_cap: dict[int, list[dict]] = collections.defaultdict(list)
     orphan_ids: set[int] = set()
+    consumed_ids: set[int] = set()  # 分支内实际渲染并计数的行（如封面图行）；未消费行落锚点
     tbl_hosts = [b for b in blocks if b["type"] == "table"]
     img_hosts = [b for b in blocks if b["type"] == "image"]
     free_orphans: list[dict] = []
@@ -976,6 +1023,24 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             # 竖排图题（高 >> 宽）保留为锚点：横排 OCR 对旋转文字不可读，图题字句另取原生块 text
             if (l["bbox"][3] - l["bbox"][1]) <= 3.0 * max(1.0, l["bbox"][2] - l["bbox"][0]):
                 orphan_ids.add(id(l))
+    # ---------- 目录单元按 index 块归属：多节目录（每节一个 index 块）按块序穿插渲染 ----------
+    toc_res = None
+    toc_unit_owner: dict[int, int | None] = {}
+    if any(b["type"] == "index" for b in blocks):
+        toc_res = parse_toc(p, (p["width"] - rule["frame_width_scan_px"]) / 2,
+                            rule["frame_width_scan_px"], cw_raw)
+        idx_bs = [b for b in blocks if b["type"] == "index"]
+        for u in toc_res["units"]:
+            cy = u["row"]["cy"] if u["type"] == "row" else u["label"]["cy"]
+            owner = None
+            for ib in idx_bs:
+                if ib["bbox_px"][1] <= cy <= ib["bbox_px"][3]:
+                    owner = ib.get("index")
+                    break
+            if owner is None:
+                owner = min(idx_bs, key=lambda ib: min(abs(cy - ib["bbox_px"][1]), abs(cy - ib["bbox_px"][3]))).get("index")
+            toc_unit_owner[id(u)] = owner
+
     # 整版/旋转图版的竖排图题：未归属原生块的低置信竖排行（横排 OCR 读旋转文字不可靠），
     # 归入其所属 image 块作竖排图题（字句取原生 image 块 text；该 OCR 行仍留作锚点，不纠不删）。
     img_vcap: dict[int, list[dict]] = collections.defaultdict(list)
@@ -1010,15 +1075,21 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
 
     def emit_cells(l: dict, cls: list[str], fs: float, tgt: float,
                    fill: bool = False, pad_em: float = 0.0,
-                   meta_override: str | None = None) -> str:
-        """字格步进由基准字号 fs 定死为 px（位置/对齐不变）；字形大小独立由 --gs 倍率微调。"""
+                   meta_override: str | None = None, lh: float | None = None,
+                   pad_px: float | None = None) -> str:
+        """字格步进由基准字号 fs 定死为 px（位置/对齐不变）；字形大小独立由 --gs 倍率微调。
+
+        lh：块级实测行距（混排字号区/诗页紧排）；pad_px：栏内按扫描 x 观测的绝对缩进。
+        """
         ws = cell_widths(l["text"], tgt, fill=fill)
         txt = "".join(
             f'<span style="width:{w * fs:.4f}px;flex:0 0 {w * fs:.4f}px">{html.escape(ch)}</span>'
             for ch, w in zip(l["text"], ws)
         )
         style = (f' style="--lfs:{fs:.3f}px;'
-                 + (f'padding-left:{pad_em * fs:.2f}px' if pad_em else '') + '"')
+                 + (f'line-height:{lh:.2f}px;' if lh else '')
+                 + (f'padding-left:{pad_px:.2f}px' if pad_px is not None
+                    else (f'padding-left:{pad_em * fs:.2f}px' if pad_em else '')) + '"')
         meta = meta_override or line_meta(l, lines.index(l))
         return f'<div class="line cells {" ".join(cls)}" {meta}{style}>{txt}</div>'
 
@@ -1078,6 +1149,163 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         cw_b = st.median([(l["bbox"][2] - l["bbox"][0]) / len(l["text"]) / cw_raw
                           for l in bl if l["text"]]) if bl else 1.0
         return (not has_sentence_end and b0 > 3.0 * cw_raw and cw_b < 0.92 * page_ratio)
+
+    # 页面级：所有 section 级题行（含各块）的行 id，用于空白归属判定
+    _sec_line_ids = {id(_l) for _rows in title_rows.values() for _r in _rows
+                     if _r["level"] == "section" for _l in _r["group"]}
+    # 页面级：doc_title 墨顶（判定栏头是否整体位于大标题上方）
+    _dt_ink_top = min((l["bbox"][1] for _rows in title_rows.values() for _r in _rows
+                       if _r["level"] == "main" for l in _r["group"]), default=None)
+
+    def _pt_margins(g: list[dict], first: bool, last: bool, first_elem: bool) -> tuple[float, float]:
+        # 文中标题上下空白逐题实测。.frame 是 flex 流，margin 不折叠：相邻两行之间的
+        # 空白必须只归属一侧，否则双计（P45/P67 教训）。归属规则（全书统一）：
+        #   题行与下邻行之间的空白 → 归本题行 mb（即使下邻是另一题行也由本行实测拥有）；
+        #   题行与上邻行之间的空白 → 上邻是 ptsec 题行（其 mb 已拥有）或 doc_title
+        #     （其 --tb 已拥有）则本题 mt=0；上邻是正文行则本题 mt 实测。
+        # 邻行池 = 本页 ch 行中 text / paragraph_title / doc_title 块、非页码、非本组、含汉字；
+        # 实测 = 中线距 − 上下两行盒高之半和，clamp [0, 2×行距]；无干净邻行回退全书标定值。
+        # 同块相邻行参与邻行搜索（两行题的行间只留行盒堆叠差），本组行排除。
+        _tf = rule["paragraph_title_blank_top_px"]
+        _bf = rule["paragraph_title_blank_bottom_px"]
+        if not first and not last:
+            return 0.0, 0.0
+        _own = {id(l) for l in g}
+        tyc = (min(l["bbox"][1] for l in g) + max(l["bbox"][3] for l in g)) / 2
+
+        def _h(l: dict) -> float:
+            return 1.25 * rule["title_font_px"] if l["block_type"] == "doc_title" else body_lh
+
+        _cands = [l for l in ch_lines
+                  if id(l) not in pn_ids and id(l) not in _own
+                  and l["block_type"] in ("text", "paragraph_title", "doc_title")
+                  and re.search(r"[\u4e00-\u9fff]", l["text"])]
+        _mt, _mb = 0.0, 0.0
+        if first:
+            _prev = max((_l for _l in _cands if (_l["bbox"][1] + _l["bbox"][3]) / 2 < tyc),
+                        key=lambda _l: (_l["bbox"][1] + _l["bbox"][3]) / 2, default=None)
+            if _prev is None:
+                # 无上邻行：本题是页面首个流元素时直接实测框顶→题顶（首元素回退全书值
+                # 会把页首题推得过低，P70 教训）；上方还有非池元素（页眉等）则保守回退
+                _hl = max(0.0, (body_lh - body_fs * rule.get("glyph_scale", 1.0)) / 2)
+                _mt = (round(max(0.0, min(l["bbox"][1] for l in g) * SCALE - top_px - _hl), 2)
+                       if first_elem else _tf)
+            elif id(_prev) in _sec_line_ids or _prev["block_type"] == "doc_title":
+                _mt = 0.0  # 空白归上邻的 mb / --tb，防双计
+            else:
+                _pcy = (_prev["bbox"][1] + _prev["bbox"][3]) / 2
+                _mt = round(min(2.0 * body_lh, max(0.0, (tyc - _pcy) * SCALE - _h(_prev) / 2 - body_lh / 2)), 2)
+        if last:
+            _next = min((_l for _l in _cands if (_l["bbox"][1] + _l["bbox"][3]) / 2 > tyc),
+                        key=lambda _l: (_l["bbox"][1] + _l["bbox"][3]) / 2, default=None)
+            if _next is None:
+                _mb = _bf
+            else:
+                _ncy = (_next["bbox"][1] + _next["bbox"][3]) / 2
+                _mb = round(min(2.0 * body_lh, max(0.0, (_ncy - tyc) * SCALE - body_lh / 2 - _h(_next) / 2)), 2)
+        return _mt, _mb
+
+    # ---------- 页级特例类（确定性判定，全书规则族的一员，非逐页打补丁） ----------
+    # (a) 双栏诗页：正文行全部无宽行且行左缘双簇分离 → 左右两栏各自成栏流（诗页两栏排版）。
+    # (b) 图文并排页：竖长图版与全部 text 块横向分离 → 文本进窄栏容器、图走 fig-plate（半版照片页）。
+    _pt_blocks = [b for b in blocks if b["type"] == "text"]
+    _tlines = [l for b in _pt_blocks for l in block_lines.get(("text", b.get("index")), [])
+               if l["text"].strip()]
+    page_special: dict | None = None
+    _plate_imgs = [b for b in blocks if b["type"] == "image"
+                   and (b["bbox_px"][3] - b["bbox_px"][1]) * SCALE > 0.45 * rule["paper_height_px"]]
+    if _tlines and len(_tlines) >= 8 and not any(
+            len(l["text"]) >= 14 and (l["bbox"][2] - l["bbox"][0]) > 0.55 * p["width"] for l in _tlines):
+        xs = sorted(l["bbox"][0] for l in _tlines)
+        _lo, _hi, _low = _two_means(xs)
+        if _hi - _lo > 1.5 * cw_raw and 4 <= len(_low) <= len(xs) - 4:
+            page_special = {"mode": "verse2col", "cut": sorted(xs)[len(_low)]}
+    if page_special is None and _plate_imgs:
+        _img = _plate_imgs[0]
+        ix0, iy0, ix1, iy1 = _img["bbox_px"]
+
+        def _blk_rng(b: dict) -> tuple[float, float, float, float]:
+            ls = [l for l in block_lines.get((b["type"], b.get("index")), []) if l["text"].strip()]
+            if not ls:
+                return (0, 0, 0, 0)
+            return (min(l["bbox"][0] for l in ls), min(l["bbox"][1] for l in ls),
+                    max(l["bbox"][2] for l in ls), max(l["bbox"][3] for l in ls))
+        _side = [b for b in blocks if b["type"] in ("text", "paragraph_title")
+                 and (lambda r: r[3] > iy0 and r[1] < iy1
+                      and (r[2] < ix0 - 0.5 * cw_raw or r[0] > ix1 + 0.5 * cw_raw))(_blk_rng(b))]
+        _side_txt = [b for b in _side if b["type"] == "text"]
+        if len(_side_txt) >= 3 and len(_side_txt) == len(_pt_blocks):
+            page_special = {"mode": "sidecol", "img": _img}
+
+    def _render_vcol(col_lines: list[dict], pitch: float, fs: float,
+                     bold_ids: set[int] | None = None) -> tuple[str, float]:
+        """栏流：栏内行按扫描 x 观测缩进、实测行距排；返回 (html, 首行 top)。"""
+        cx0 = min(l["bbox"][0] for l in col_lines) * SCALE
+        cx1 = max(l["bbox"][2] for l in col_lines) * SCALE
+        width = max(60.0, cx1 - cx0)
+        items = []
+        for l in sorted(col_lines, key=lambda x: x["bbox"][1]):
+            tgt = max(4.0, width / fs)
+            pad = l["bbox"][0] * SCALE - cx0
+            cls = ["verse", "ptv"] if bold_ids and id(l) in bold_ids else ["verse"]
+            items.append(emit_cells(l, cls, fs, tgt, fill=False,
+                                    pad_px=pad, lh=pitch))
+        top = min(l["bbox"][1] for l in col_lines) * SCALE - top_px
+        return (f'<div class="vcol" style="left:{cx0 - rule["frame_left_px"]:.1f}px;'
+                f'top:{top:.1f}px;width:{width:.1f}px">' + "".join(items) + "</div>"), top
+
+    special_member_ids: set[int] = set()
+    special_emitted = False
+    special_html = ""
+    special_h = 0.0
+    if page_special is not None:
+        if page_special["mode"] == "verse2col":
+            # 成员 = 全部正文块 + 版心内小节题（如「合唱:」）；页面大题（在全部正文行之前）不进栏
+            _first_ty = min(l["bbox"][1] for l in _tlines)
+            for b in blocks:
+                if b["type"] == "text":
+                    special_member_ids.add(id(b))
+                elif b["type"] == "paragraph_title":
+                    r = [l["bbox"][1] for l in block_lines.get(("paragraph_title", b.get("index")), [])
+                         if l["text"].strip()]
+                    if r and min(r) > _first_ty:
+                        special_member_ids.add(id(b))
+            _mlines = [l for b in blocks if id(b) in special_member_ids
+                       for l in block_lines.get((b["type"], b.get("index")), [])]
+            _pt_line_ids = {id(l) for b in blocks
+                            if b["type"] == "paragraph_title" and id(b) in special_member_ids
+                            for l in block_lines.get(("paragraph_title", b.get("index")), [])}
+            _ys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in _mlines if l["text"].strip())
+            _g = [b2 - a2 for a2, b2 in zip(_ys, _ys[1:]) if 55 < b2 - a2 < 140]
+            _pitch = round(st.median(_g) * SCALE, 2) if len(_g) >= 4 else body_lh
+            _cut = page_special["cut"]
+            _left = [l for l in _mlines if l["bbox"][0] < _cut]
+            _right = [l for l in _mlines if l["bbox"][0] >= _cut]
+            col_a, _ta = _render_vcol(_left, _pitch, body_fs, bold_ids=_pt_line_ids)
+            col_b, _tb = _render_vcol(_right, _pitch, body_fs, bold_ids=_pt_line_ids)
+            _bot = max((max(l["bbox"][3] for l in c) for c in (_left, _right) if c), default=0)
+            special_h = (_bot - min(l["bbox"][1] for l in _mlines)) * SCALE + _pitch
+            special_html = f'<div class="cols2" data-h="{special_h:.1f}">{col_a}{col_b}</div>'
+        else:  # sidecol：窄栏文本容器 + fig-plate 图版
+            _mlines = [l for b in blocks if id(b) in special_member_ids
+                       for l in block_lines.get((b["type"], b.get("index")), [])]
+            _cws = [(l["bbox"][2] - l["bbox"][0]) / len(l["text"]) for l in _mlines if len(l["text"]) >= 6]
+            _fs = body_fs
+            if len(_cws) >= 3:
+                bcw = st.median(_cws)
+                if abs(bcw - rule["dense_cw_scan_px"]) < abs(bcw - rule["normal_cw_scan_px"]):
+                    _fs = rule["dense_font_px"]
+            _ys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in _mlines if l["text"].strip())
+            _g = [b2 - a2 for a2, b2 in zip(_ys, _ys[1:]) if 40 < b2 - a2 < 140]
+            _pitch = round(st.median(_g) * SCALE, 2) if len(_g) >= 4 else body_lh
+            col, _top = _render_vcol(_mlines, _pitch, _fs)
+            _bot = max(l["bbox"][3] for l in _mlines)
+            special_h = (_bot - min(l["bbox"][1] for l in _mlines)) * SCALE + _pitch
+            special_html = f'<div class="cols2" data-h="{special_h:.1f}">{col}</div>'
+        for b in blocks:
+            if id(b) in special_member_ids:
+                for l in block_lines.get((b["type"], b.get("index")), []):
+                    special_member_ids.add(id(l))
 
     for b in blocks:
         bt = b["type"]
@@ -1164,11 +1392,13 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 flow_chars += len(l["text"])
             continue
         if bt == "index":
-            # 目录页：视觉行成排 → 一级条目（左题名 + 引导点 + 右对齐作者/页码）/ 二级来源行
-            # （引导点起于缩进位、整行右对齐）/ 小资料盒装块（浮动标签 + 两行缩进正文），
-            # 组间空行由行网格间距标定；全部字符原样进入 DOM，守恒口径不变。
-            res = parse_toc(p, (p["width"] - rule["frame_width_scan_px"]) / 2,
-                            rule["frame_width_scan_px"], cw_raw)
+            # 目录页按块归属渲染：一页可有多个 index 块（多节目录），parse_toc 整页解析一次，
+            # 单元按 y 归属各自 index 块、随块序穿插渲染（修复多节目录顺序错位与重复计数）
+            res = toc_res
+            units = [u for u in res["units"] if toc_unit_owner.get(id(u)) == b.get("index")]
+            if not units:
+                continue
+            # 视觉行成排 → 一级条目（左题名 + 引导点 + 右对齐作者/页码）/ 二级来源行 / 小资料盒装块
             heavy = set(rule.get("toc_heavy_rows", {}).get(str(p["page"]), []))
 
             def toc_meta(frags: list[dict]) -> str:
@@ -1212,7 +1442,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                     parts.append(f'<span class="toc-main">{html.escape(left)}</span>')
                 return f'<div class="{" ".join(cls)}" {toc_meta(r["frags"])}>{"".join(parts)}</div>'
 
-            for u in res["units"]:
+            for u in units:
                 gap_cls = ["toc-gap"] if u["gap_before"] else []
                 if u["type"] == "row":
                     r = u["row"]
@@ -1243,14 +1473,29 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 hstyle = (rule.get("header_styles") or {}).get(str(p["page"]), {}).get("style", "kai")
                 meta = line_meta(primary, lines.index(primary))
                 txt = html.escape(primary["text"])
-                if hstyle == "box":
-                    flow.append(f'<div class="hdr-wrap"><span class="hdr-box" {meta}>{txt}</span></div>')
-                elif hstyle == "heavy":
-                    flow.append(f'<div class="line header hdr-heavy" {meta}>{txt}</div>')
+                # 栏头整体位于大标题上方（天头栏区）→ 绝对定位到扫描位、不占正文流：
+                # doc_title 页框顶即标题位（title_top_px），栏头入流会把整页正文推低数十 px（P114 教训）
+                _hdr_above = (_dt_ink_top is not None
+                              and primary["bbox"][3] <= _dt_ink_top + 0.02 * rule["paper_height_px"] / SCALE)
+                if _hdr_above:
+                    _hy = primary["bbox"][1] * SCALE / rule["paper_height_px"] * 100
+                    _hx = primary["bbox"][0] / W * 100
+                    if hstyle == "box":
+                        _inner = f'<span class="hdr-box" {meta}>{txt}</span>'
+                    else:
+                        _hcls = "hdr-heavy" if hstyle == "heavy" else "hdr-kai"
+                        _inner = f'<div class="hdr-aline {_hcls}" {meta}>{txt}</div>'
+                    anchors.append(f'<div class="hdr-afloat" style="left:{_hx:.2f}%;top:{_hy:.2f}%">{_inner}</div>')
+                    anchor_chars += len(primary["text"])
                 else:
-                    flow.append(f'<div class="line header hdr-kai" {meta}>{txt}</div>')
-                flow_lines += 1
-                flow_chars += len(primary["text"])
+                    if hstyle == "box":
+                        flow.append(f'<div class="hdr-wrap"><span class="hdr-box" {meta}>{txt}</span></div>')
+                    elif hstyle == "heavy":
+                        flow.append(f'<div class="line header hdr-heavy" {meta}>{txt}</div>')
+                    else:
+                        flow.append(f'<div class="line header hdr-kai" {meta}>{txt}</div>')
+                    flow_lines += 1
+                    flow_chars += len(primary["text"])
             continue
         if bt == "code":
             cdlh = rule["code_line_height_px"]
@@ -1297,6 +1542,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                     flow.append(f'<div class="line cover-line" {meta}>{html.escape("  ".join(l["text"] for l in g))}</div>')
                     flow_lines += len(g)
                     flow_chars += sum(len(l["text"]) for l in g)
+                    consumed_ids.update(id(l) for l in g)
             else:
                 x0, y0, x1, y1 = b["bbox_px"]
                 fw, fh = (x1 - x0) * SCALE, (y1 - y0) * SCALE
@@ -1338,8 +1584,8 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                         t = l["text"]
                         ascii_heavy = (len(re.findall(r"[A-Za-z]", t))
                                        > len(re.findall(r"[\u4e00-\u9fff]", t)))
-                        cls = "line fig-cap en" if ascii_heavy else "line fig-cap"
-                        parts.append(f'<div class="{cls}" {line_meta(l, lines.index(l))}>'
+                        cap_cls = "line fig-cap en" if ascii_heavy else "line fig-cap"
+                        parts.append(f'<div class="{cap_cls}" {line_meta(l, lines.index(l))}>'
                                      f'{html.escape(t)}</div>')
                         cap_h += rule["normal_font_px"] * 1.62
                     cap_html = f'<div class="fig-caps">{"".join(parts)}</div>'
@@ -1362,6 +1608,8 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                                 f'{img_html}{v_html}{cap_html}</div>')
             continue
         if bt in {"doc_title", "paragraph_title"}:
+            if page_special is not None and id(b) in special_member_ids:
+                continue  # 特例页的栏内小节题已进栏流容器
             rows = title_rows.get((bt, b.get("index")), [])
             emitted = {id(l) for r in rows for l in r["group"]}
             for l in bl:
@@ -1374,7 +1622,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                     f'style="left:{l["bbox"][0]/W*100:.2f}%;top:{l["bbox"][1]*SCALE/rule["paper_height_px"]*100:.2f}%">'
                     f'{html.escape(l["text"][:18])}</div>'
                 )
-            for r in rows:
+            for _ri, r in enumerate(rows):
                 g = r["group"]
                 meta = (line_meta(g[0], lines.index(g[0])) if len(g) == 1
                         else merged_line_meta([(l, lines.index(l)) for l in g]))
@@ -1404,16 +1652,55 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                         for ch in txt
                     )
                     pcls = "ptsec" if level == "section" else "ptcompact"
-                    flow.append(f'<div class="line cells ptitle {pcls}" {meta} '
-                                f'style="--lfs:{body_fs:.3f}px">{cells}</div>')
+                    if pcls == "ptsec":
+                        _mt, _mb = _pt_margins(g, _ri == 0, _ri == len(rows) - 1, not flow)
+                        flow.append(f'<div class="line cells ptitle {pcls}" {meta} '
+                                    f'data-mt="{_mt:.2f}" data-mb="{_mb:.2f}" '
+                                    f'style="--lfs:{body_fs:.3f}px;margin-top:{_mt:.2f}px;'
+                                    f'margin-bottom:{_mb:.2f}px">{cells}</div>')
+                    else:
+                        flow.append(f'<div class="line cells ptitle {pcls}" {meta} '
+                                    f'style="--lfs:{body_fs:.3f}px">{cells}</div>')
                 titles += 1
                 flow_lines += len(g)
                 flow_chars += sum(len(l["text"]) for l in g)
             continue
+        if page_special is not None and bt == "text":
+            if not special_emitted:
+                flow.append(special_html)
+                flow_lines += sum(1 for bb in blocks if id(bb) in special_member_ids
+                                  for l in block_lines.get((bb["type"], bb.get("index")), []))
+                flow_chars += sum(len(l["text"]) for bb in blocks if id(bb) in special_member_ids
+                                  for l in block_lines.get((bb["type"], bb.get("index")), []))
+                special_emitted = True
+            continue
         if bt != "text":
             continue
-        # 正文块：字号按页级档位固定，小字按块级语义/几何统一判定（绝不逐行、绝不分半）
+        # 正文块：字号按页级档位为缺省；同页混排字号区（如小字引文列表）按块内字格宽就近归属
+        # 标定档位；块级行距/窄栏目标宽用本块观测。小字按块级语义/几何判定（绝不逐行、绝不分半）。
         is_note = is_small_block(bl)
+        blk_fs, blk_lh, blk_tgt = body_fs, body_lh, target_em
+        _narrow = False
+        if not is_note:
+            _cws = [(l["bbox"][2] - l["bbox"][0]) / len(l["text"]) for l in bl if len(l["text"]) >= 8]
+            d_cw, n_cw2 = rule["dense_cw_scan_px"], rule["normal_cw_scan_px"]
+            if len(_cws) >= 2:
+                bcw = st.median(_cws)
+                near_dense = abs(bcw - d_cw) < abs(bcw - n_cw2)
+                if min(abs(bcw - d_cw), abs(bcw - n_cw2)) < 0.10 * n_cw2 and near_dense != (tier == "dense"):
+                    blk_fs = rule["dense_font_px"] if near_dense else rule["normal_font_px"]
+                    blk_lh = rule["dense_line_height_px"] if near_dense else rule["normal_line_height_px"]
+            blk_tgt = round(rule["frame_width_px"] / blk_fs, 3)
+            _ys = sorted((l["bbox"][1] + l["bbox"][3]) / 2 for l in bl)
+            _g = [b2 - a2 for a2, b2 in zip(_ys, _ys[1:]) if 55 < b2 - a2 < 140]
+            if len(_g) >= 4:
+                _pitch = st.median(_g) * SCALE
+                if abs(_pitch - blk_lh) > 2.0 and 1.02 * blk_fs <= _pitch <= 1.15 * blk_lh:
+                    blk_lh = round(_pitch, 2)
+            _bw = max((l["bbox"][2] for l in bl), default=0) - min((l["bbox"][0] for l in bl), default=0)
+            if len(bl) >= 3 and _bw * SCALE < 0.8 * rule["frame_width_px"]:
+                _narrow = True
+                blk_tgt = round(_bw * SCALE / blk_fs, 3)
         last_idx = bl[-1] if bl else None
         if cls == "back-matter":
             for l in bl:
@@ -1451,7 +1738,7 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                 if l is bl[0] and 1.2 * cw_raw <= l["bbox"][0] - base_x <= 3.0 * cw_raw:
                     c.append("para-start")
                     para_starts += 1
-                if l is not last_idx:
+                if l is not last_idx and not _narrow:
                     c.append("justify")
             if is_note:
                 tgt = small_tgt - rule["note_indent_em"]
@@ -1464,13 +1751,13 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
                     max_width_err = max(max_width_err, abs(sum(ws) - tgt))
                 else:
                     max_tail_overflow = max(max_tail_overflow, sum(ws) - tgt)
-                flow.append(emit_cells(l, c, body_fs, tgt, fill="justify" in c,
-                                       pad_em=2.0 if "para-start" in c else 0.0))
+                flow.append(emit_cells(l, c, blk_fs, tgt, fill="justify" in c,
+                                       pad_em=2.0 if "para-start" in c else 0.0, lh=blk_lh))
             flow_lines += 1
             flow_chars += len(l["text"])
 
     # 未进入正文流的行：seal 通道、未归属行、footer/equation 块行、header 非主行 → 原位置锚点
-    used = set(pn_ids) | orphan_ids
+    used = set(pn_ids) | orphan_ids | consumed_ids
     for cap_l in table_cap.values():
         for l in cap_l:
             used.add(id(l))
@@ -1484,7 +1771,9 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             if primary:
                 used.add(id(primary))
     for l in ch_lines:
-        if l["block_type"] in rendered_buckets and l["block_type"] != "header":
+        # image 块行不在此强制标记：封面图行已在分支内显式消费；正文图版（地图等）块内 OCR 行
+        # 留作溯源锚点——标注本身已随图版裁图可见，不渲染重复文字、不丢字符（第二册地图页教训）
+        if l["block_type"] in rendered_buckets and l["block_type"] not in {"header", "image"}:
             used.add(id(l))
     for j, l in enumerate(lines):
         if id(l) in used:
@@ -1521,7 +1810,13 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         elif 'class="line cells' in frag:
             head = frag.split('class="line cells ', 1)[1][:40]
             if "ptitle" in head:
-                pred_h += body_lh + (2.0 * rule["paragraph_title_blank_px"] if "ptsec" in head else 0.0)
+                _mmt = re.search(r'data-mt="([\d.]+)"', frag)
+                _mmb = re.search(r'data-mb="([\d.]+)"', frag)
+                if _mmt and _mmb:
+                    pred_h += body_lh + float(_mmt.group(1)) + float(_mmb.group(1))
+                else:
+                    pred_h += body_lh + (rule["paragraph_title_blank_top_px"] + rule["paragraph_title_blank_bottom_px"]
+                                        if "ptsec" in head else 0.0)
                 ptitles += 1
             else:
                 pred_h += note_lh if "note" in head else body_lh
@@ -1536,7 +1831,13 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
             pred_h += 1.9 * body_fs
         elif 'class="line header' in frag or 'class="hdr-wrap' in frag:
             pred_h += 1.8 * rule["header_font_ratio"] * rule["normal_font_px"]
+        elif 'class="cols2"' in frag:
+            m = re.search(r'data-h="([\d.]+)"', frag)
+            if m:
+                pred_h += float(m.group(1))
         elif 'class="native-table' in frag:
+            if 'fig-plate' in frag:
+                continue  # 整版图绝对定位在纸面，不占正文流高度
             m = re.search(r'data-h="([\d.]+)"', frag)
             pred_h += float(m.group(1)) if m else 0.0
         elif 'class="line cover-line' in frag:
@@ -1584,8 +1885,21 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="全册页级 1:1 确定性还原工作台渲染（按 --run-id 选册）")
+    ap.add_argument("--run-id", default=LEGACY_RUN_ID,
+                    help="exp_overnight/<run_id>/full_ocr.json 的册号（默认第一册，兼容历史路径）")
+    ap.add_argument("--title", default=None, help="工作台标题（默认从 PDF 名推导）")
+    ap.add_argument("--html-only", action="store_true",
+                    help="仅重渲染 HTML/JSON，跳过已有扫描缩略图与高清图")
+    args = ap.parse_args()
+    configure(args.run_id, args.title)
     FULL = json.loads(DATA.read_text(encoding="utf-8"))
     PAGES = reconcile_block_lines(FULL["pages"])
+    # 视图尺度按本册扫描页宽推导（跨册自适应），标定与渲染共用同一值
+    _sc = scale_for_pages(PAGES)
+    il_set_scale(_sc)
+    set_scale(_sc)
+    N_PAGES = len(PAGES)
     def _scan_loader(pg: dict):
         # 仅目录页标定用：读原扫描灰度图量粗重题名与二级引导点缩进（分类用，不决定版式位置）
         import numpy as np
@@ -1618,7 +1932,8 @@ def main() -> None:
             f'--pt:{top}px;--pb:{rule["frame_bottom_px"]}px;'
             f'--ind:{rule["indent_px"]}px;--pg:{rule["para_gap_px"]}px;'
             f'--tt:{rule["title_gap_top_px"]}px;--tb:{rule["title_gap_bottom_px"]}px;'
-            f'--ttop:{rule["title_top_px"]}px;--ptblank:{rule["paragraph_title_blank_px"]}px;'
+            f'--ttop:{rule["title_top_px"]}px;'
+            f'--ptbt:{rule["paragraph_title_blank_top_px"]}px;--ptbb:{rule["paragraph_title_blank_bottom_px"]}px;'
             f'--pn:{rule["pageno_bottom_px"]}px;--pntf:{rule["pageno_top_px"]}px;'
             f'--tfs:{rule["title_font_px"]}px;'
             f'--nfs:{rule["small_font_px"]}px;--nind:{rule["note_indent_em"]}em;'
@@ -1649,7 +1964,7 @@ def main() -> None:
             ) if rule.get("cover_page") else '')
         )
 
-    html_only = "--html-only" in sys.argv  # 仅重渲染 HTML/JSON，跳过已有扫描缩略图与高清图
+    html_only = args.html_only  # 仅重渲染 HTML/JSON，跳过已有扫描缩略图与高清图
     pages_html, stats = [], []
     for i, p in enumerate(PAGES):
         dst = IMG_DIR / Path(p["scan"]).name
@@ -1707,7 +2022,7 @@ def main() -> None:
                         or s["ocr_chars"] != s["restored_chars"]),
     }
     audit = audit_layout(PAGES, rule, stats)
-    doc = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>摘译 1975第1期 · 全册页级 1:1 对照工作台</title>
+    doc = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>{TITLE} · 全册页级 1:1 对照工作台</title>
 <style>
 @font-face{{font-family:FandolSongBold;src:url("_fonts/FandolSong-Bold.otf") format("opentype")}}
 @font-face{{font-family:FandolSongReg;src:url("_fonts/FandolSong-Regular.otf") format("opentype")}}
@@ -1779,7 +2094,7 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .line.title + .line{{margin-top:0}}
 .line.title-sub{{text-align:center;line-height:var(--lh);margin:0;font-size:calc(var(--lfs,var(--fs)) * var(--gs))}}
 .line.ptitle{{justify-content:center;text-align:center;font-weight:700;line-height:var(--lh);margin:0}}
-.line.ptitle.ptsec{{margin:var(--ptblank) 0}}
+.line.ptitle.ptsec{{margin:var(--ptbt) 0 var(--ptbb)}}
 .line.ptitle.ptleft{{display:block;text-align:left;white-space:nowrap;font-size:calc(var(--lfs,var(--fs)) * var(--gs));letter-spacing:.02em}}
 .line.ptitle.pthead{{display:block;text-align:left;white-space:nowrap;font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
  font-weight:900;-webkit-text-stroke:.04em;font-size:calc(1.12 * var(--lfs,var(--fs)) * var(--gs));line-height:1.3;margin:0 0 .35em}}
@@ -1842,6 +2157,12 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .line.orphan-line{{text-align:center;white-space:nowrap;line-height:1.62;font-size:calc(var(--fs) * var(--gs))}}
 .fig-vtitle{{position:absolute;display:block;white-space:nowrap;transform:rotate(-90deg);transform-origin:left top;text-align:left;font-weight:400;color:#111}}
 .hdr-wrap{{flex:0 0 auto;display:flex;justify-content:flex-start;margin:0 0 .85em}}
+.hdr-afloat{{position:absolute;font-weight:var(--fw);color:#111}}
+.hdr-afloat .hdr-aline{{white-space:nowrap}}
+.hdr-afloat .hdr-heavy{{font-family:"SimHei","Heiti SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+ -webkit-text-stroke:.05em;font-size:calc(1.12 * var(--fs) * var(--gs))}}
+.hdr-afloat .hdr-kai{{font-family:"KaiTi","楷体","STKaiti","Kaiti SC",LXGWWenKaiGB,serif;font-weight:400;
+ letter-spacing:.03em;font-size:calc(1.06 * var(--fs) * var(--gs))}}
 .hdr-box{{display:inline-block;padding:.30em .55em .30em .92em;line-height:1.15;letter-spacing:.36em;
  font-family:"KaiTi","楷体","STKaiti","Kaiti SC",LXGWWenKaiGB,serif;font-weight:400;font-size:calc(var(--fs) * var(--gs));
  border:4px solid transparent;
@@ -1867,6 +2188,10 @@ body[data-view="scan"] .pg>.panel:nth-child(2),body[data-view="restore"] .pg>.pa
 .native-table table.tbl{{border-collapse:collapse;border:none;margin:0 auto;table-layout:fixed;background:transparent}}
 .native-table table.tbl td{{border:none;padding:0 .22em;vertical-align:top;word-break:normal;
  font-size:calc(var(--tbf) * var(--gs));line-height:var(--tblh)}}
+.cols2{{position:relative;flex:0 0 auto}}
+.vcol{{position:absolute;top:0}}
+.line.cells.verse{{justify-content:flex-start}}
+.line.cells.verse.ptv{{font-weight:700}}
 .native-table table.tbl td.tbl-r{{text-align:right;white-space:nowrap;vertical-align:bottom}}
 .native-table table.tbl td.tbl-lh{{text-align:left;white-space:nowrap}}
 .native-table table.tbl td.tbl-l{{text-align:left;text-indent:-1em;padding-left:calc(.22em + 1em)}}
@@ -1932,7 +2257,7 @@ body.show-anchors .anchor:hover{{color:#dc2626;text-decoration:underline;backgro
 #toast{{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;
  padding:7px 14px;border-radius:6px;font-size:12px;display:none;z-index:60}}
 </style></head><body data-view="both">
-<header><div class="htop"><div style="min-width:0"><h1>摘译·外国哲学历史经济 1975第1期（总第一期）· 全册 168 页 1:1 确定性还原对照</h1>
+<header><div class="htop"><div style="min-width:0"><h1>{TITLE} · 全册 {N_PAGES} 页 1:1 确定性还原对照</h1>
 <div class="sub">MinerU standard 全功能原生 middle_json（Layout/VLM/OCR/Table/MFR/seal 全开）+ 同套 PP-OCRv6 ch/seal 行级输出；扫描后零新增模型、零纠错、零剔噪；版心/字号/行距/标题/脚注/页码由全册扫描几何逆向标定一次、正向生成，排不顺的页进入 OCR 异常反查清单；扫描坐标仅用于溯源锚点。</div></div>
 <span class="lbl" id="pageInd">1 / {len(stats)}</span></div>
 <div class="bar">
@@ -2284,7 +2609,8 @@ show(q?Math.max(0,Math.min(STATS.length-1,+q-1)):0,true);
                                "small_font_px", "small_line_height_px",
                                "safe_content_px", "frame_width_px", "frame_left_px",
                                "frame_top_px", "pageno_top_px", "pageno_bottom_px", "title_font_px",
-                               "title_top_px", "title_sink_px", "paragraph_title_blank_px",
+                               "title_top_px", "title_sink_px",
+                               "paragraph_title_blank_top_px", "paragraph_title_blank_bottom_px",
                                "paragraph_title_min_width_em",
                                "title_gap_top_px", "title_gap_bottom_px", "footnote_font_px",
                                "footnote_gap_px", "index_font_px", "table_font_px",

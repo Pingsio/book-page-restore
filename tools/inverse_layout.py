@@ -13,8 +13,23 @@ import re
 import statistics as st
 from pathlib import Path
 
-SCALE = 0.218  # 视图尺度：3604×5294 → 786×1154（与 10 页基线同尺度）
+SCALE = 0.218  # 默认视图尺度（3604×5294 → 786×1154）；实际由 scale_for_pages() 按各册扫描宽度推导
+VIEW_W = 786.0  # 视图纸面宽（view px），跨册恒定；SCALE = VIEW_W / 扫描宽
 GLYPH_SCALE_DEFAULT = 0.927  # 渲染层字形倍率默认值（用户逐页对照定档，见 WORKLOG v9）
+
+
+def scale_for_pages(pages: list[dict]) -> float:
+    """按本册扫描页宽中位数推导视图尺度：同一册内扫描尺寸一致，跨册自适应。
+
+    第二册扫描 3471×5097 与第一册 3604×5294 不同，写死 0.218 会系统性放大 4%。
+    """
+    return round(VIEW_W / st.median(p["width"] for p in pages), 6)
+
+
+def set_scale(v: float) -> None:
+    """设本进程的视图尺度（标定与渲染共用同一值，一次设置全局生效）。"""
+    global SCALE
+    SCALE = float(v)
 
 
 def _q(vals: list[float], p: float) -> float:
@@ -784,7 +799,10 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     title_top = round(st.median(doc_title_tops) * SCALE, 2) if doc_title_tops else frame_top
     title_font = round(st.median(doc_title_h) * SCALE, 2) if doc_title_h else round(n_font * 1.35, 2)
     title_gap_bottom = round(st.median(doc_title_to_body) * SCALE, 2) if doc_title_to_body else 40.0
-    pt_blank = round(st.median(pt_center_prev + pt_center_next) - n_lh, 2) if (pt_center_prev or pt_center_next) else n_lh
+    # 文中标题上/下空白分别标定：同一册里上距与下距常常不对称（池化取中位再双侧各放一次
+    # 会系统性多占半行，混排页累计溢出——第二册 P61/64/70 教训）。
+    pt_blank_top = round(max(0.0, st.median(pt_center_prev) - n_lh), 2) if pt_center_prev else n_lh
+    pt_blank_bottom = round(max(0.0, st.median(pt_center_next) - n_lh), 2) if pt_center_next else n_lh
     pt_min_width_em = round(st.median(pt_width_em), 2) if pt_width_em else 6.0
     indent_em = round(st.median(indent_ratios), 2) if indent_ratios else 2.0
     note_indent_em = round(st.median(note_indents), 1) if note_indents else 9.5
@@ -816,15 +834,46 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
                 cs = sorted((l["bbox"][0] + l["bbox"][2]) / 2 for l in hr)
                 toc_head_pitch.append(st.median([b - a for a, b in zip(cs, cs[1:])]) / 2.0)
 
+    # 目录行距三層口径：条目行距（同组相邻单元）/ 篇间空隙 / 大节空隙。
+    # 旧口径对全部行间距取中位，第二册「条目 28 / 篇间 40 / 节间 72」三峰混测出 36-40 的假行距。
+    # 现按 parse_toc 单元的同组相邻间距（gap_before 之外）为主观测：
+    # 双峰显著（低簇≥4 且 ≥25%、分离度>20%）时 2-means 拆成条目行距 + 篇间附加；
+    # 单峰（第一册）沿用旧的全行距中位口径，不动已验收值。
+    toc_run_gaps: list[float] = []
+    toc_grp_gaps: list[float] = []
+    if toc_infos:
+        for p, ti in toc_infos:
+            last_cy = None
+            for u in ti["units"]:
+                cy = u["row"]["cy"] if u["type"] == "row" else u["label"]["cy"]
+                if last_cy is not None and cy - last_cy > 0.25 * n_cw:
+                    (toc_grp_gaps if u["gap_before"] else toc_run_gaps).append(cy - last_cy)
+                last_cy = cy
     toc_pitch_small = toc_pitch_big = []
     if toc_infos and toc_all_gaps:
         p0 = st.median(toc_all_gaps)
-        toc_pitch_small = [g for g in toc_all_gaps if g < 1.5 * p0]
-        toc_pitch_big = [g for g in toc_all_gaps if g >= 1.5 * p0]
-        toc_pitch_scan = st.median(toc_pitch_small) if toc_pitch_small else p0
-        toc_gap_scan = max(0.0, st.median(toc_pitch_big) - toc_pitch_scan) if toc_pitch_big else 0.0
-        toc_pitch = round(toc_pitch_scan * SCALE, 2)
-        toc_group_gap = round(toc_gap_scan * SCALE, 2)
+        lo = hi = 0.0
+        low_idx: set[int] = set()
+        if len(toc_run_gaps) >= 8:
+            lo, hi, low_idx = _two_means(toc_run_gaps)
+        if (hi - lo > 0.2 * lo and lo > 0
+                and 4 <= len(low_idx) < len(toc_run_gaps)
+                and len(low_idx) >= 0.25 * len(toc_run_gaps)):
+            cut = sorted(toc_run_gaps)[len(low_idx)]
+            lo_m = st.median([g for g in toc_run_gaps if g < cut])
+            # 行距取低簇（条目内）；组起附加 = 实测组起距 − 行距（夹在 [0, 2×行距]）
+            toc_pitch = round(lo_m * SCALE, 2)
+            base = st.median(toc_grp_gaps) if toc_grp_gaps else hi_m
+            toc_group_gap = round(min(max(0.0, base - lo_m), 2.0 * lo_m) * SCALE, 2)
+        elif toc_grp_gaps:
+            toc_group_gap = round(min(max(0.0, st.median(toc_grp_gaps) - st.median(toc_run_gaps)) * SCALE, 2.0 * st.median(toc_run_gaps) * SCALE), 2)
+        else:
+            toc_pitch_small = [g for g in toc_all_gaps if g < 1.5 * p0]
+            toc_pitch_big = [g for g in toc_all_gaps if g >= 1.5 * p0]
+            toc_pitch_scan = st.median(toc_pitch_small) if toc_pitch_small else p0
+            toc_gap_scan = max(0.0, st.median(toc_pitch_big) - toc_pitch_scan) if toc_pitch_big else 0.0
+            toc_pitch = round(toc_pitch_scan * SCALE, 2)
+            toc_group_gap = round(toc_gap_scan * SCALE, 2)
     else:
         toc_pitch, toc_group_gap = n_lh, 0.0
     toc_l1_font = round(st.median(toc_l1_cws) * SCALE, 2) if toc_l1_cws else n_font
@@ -1092,7 +1141,8 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
         "title_gap_top_px": title_gap_top,
         "title_gap_bottom_px": title_gap_bottom,
         "paragraph_title_font_ratio": 1.0,
-        "paragraph_title_blank_px": pt_blank,
+        "paragraph_title_blank_top_px": pt_blank_top,
+        "paragraph_title_blank_bottom_px": pt_blank_bottom,
         "paragraph_title_min_width_em": pt_min_width_em,
         "indent_px": round(indent_em * n_font, 2),
         "indent_em": indent_em,

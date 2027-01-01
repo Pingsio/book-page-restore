@@ -31,12 +31,25 @@ OUT_DIR = LAB / "notes" / "_releases"
 INDEX = OUT_DIR / "INDEX.md"
 
 # 纳入快照的产物：工作台 + 标定/守恒/DOM 三份验收 JSON
-ARTIFACTS = [
-    ("full_book_compare.html", LAB / "notes" / "full_book_compare.html"),
-    ("full_book_check.json", LAB / "analysis" / "full_book_check.json"),
-    ("inverse_layout.json", LAB / "analysis" / "inverse_layout.json"),
-    ("dom_layout_audit.json", LAB / "analysis" / "dom_layout_audit.json"),
-]
+def _artifacts(book: str | None) -> list[tuple[str, Path]]:
+    """按册号返回产物清单；默认第一册沿用历史根目录，其他册在 notes/<book>/ 与 analysis/<book>/。"""
+    lab = LAB
+    if not book or book == "O_1975_1_8dd9a93f":
+        return [
+            ("full_book_compare.html", lab / "notes" / "full_book_compare.html"),
+            ("full_book_check.json", lab / "analysis" / "full_book_check.json"),
+            ("inverse_layout.json", lab / "analysis" / "inverse_layout.json"),
+            ("dom_layout_audit.json", lab / "analysis" / "dom_layout_audit.json"),
+        ]
+    return [
+        ("full_book_compare.html", lab / "notes" / book / "full_book_compare.html"),
+        ("full_book_check.json", lab / "analysis" / book / "full_book_check.json"),
+        ("inverse_layout.json", lab / "analysis" / book / "inverse_layout.json"),
+        ("dom_layout_audit.json", lab / "analysis" / book / "dom_layout_audit.json"),
+    ]
+
+
+ARTIFACTS = _artifacts(None)  # 由 main() 按命令行 --book 覆盖
 RULE_KEYS = [
     "glyph_scale", "normal_font_px", "normal_line_height_px", "dense_font_px",
     "dense_line_height_px", "frame_width_px", "frame_top_px", "pageno_top_px",
@@ -102,7 +115,9 @@ def _collect() -> dict:
     }
 
 
-def cmd_save(note: str) -> None:
+def cmd_save(note: str, book: str | None = None) -> None:
+    global ARTIFACTS
+    ARTIFACTS = _artifacts(book)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     info = _collect()
     seq = max((int(z.stem.split("_")[0]) for z in _snapshots()), default=0) + 1
@@ -111,7 +126,7 @@ def cmd_save(note: str) -> None:
     name = f"{sid}_{now:%Y%m%d-%H%M}"
     dirty = [l for l in _git("status", "--porcelain").splitlines() if l.strip()]
     manifest = {
-        "id": sid, "created": now.isoformat(timespec="seconds"), "note": note,
+        "id": sid, "created": now.isoformat(timespec="seconds"), "note": note, "book": book,
         "git": {
             "commit": _git("rev-parse", "--short", "HEAD"),
             "commit_full": _git("rev-parse", "HEAD"),
@@ -192,8 +207,9 @@ def cmd_restore(key: str) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="工作台版本快照（notes/_releases）")
+    ap.add_argument("--book", default=None, help="册号（exp_overnight/<run_id>），默认第一册")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("save"); p.add_argument("note"); p.set_defaults(fn=lambda a: cmd_save(a.note))
+    p = sub.add_parser("save"); p.add_argument("note"); p.set_defaults(fn=lambda a: cmd_save(a.note, a.book))
     sub.add_parser("list").set_defaults(fn=lambda a: cmd_list())
     p = sub.add_parser("show"); p.add_argument("id"); p.set_defaults(fn=lambda a: cmd_show(a.id))
     p = sub.add_parser("diff"); p.add_argument("a"); p.add_argument("b"); p.set_defaults(fn=lambda a: cmd_diff(a.a, a.b))
