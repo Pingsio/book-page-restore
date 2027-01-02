@@ -115,8 +115,16 @@ def is_page_number_line(p: dict, l: dict, rule: dict) -> bool:
             and (l["bbox"][3] - l["bbox"][1]) < hmax)
 
 
-def _page_class(p: dict, rule: dict | None = None) -> str:
-    """页面类型判定：正文页必须有页码行；封面/封底/元数据页不参与正文占位审计。"""
+_META_TEXT_KEYS = ("[General Information]", "书名 =", "SS号=", "DX号=")
+_BM_LIST_TAGS = ("封面页", "版权页", "目录页")
+
+
+def _calibration_class(p: dict, rule: dict | None = None) -> str:
+    """全册标定样本分类：仅页码行可识别的正文页参与全册基准统计。
+
+    OCR 会漏检个别页的页码行；若把这些页混入标定，其局部字宽偏差会拉偏全册中位，
+    使全书正常页跟着漂移。故基准样本要求正面页码证据，与单页渲染语义分类分离。
+    """
     bts = {b["type"] for b in p["blocks"]}
     if "code" in bts:
         return "metadata"
@@ -126,12 +134,42 @@ def _page_class(p: dict, rule: dict | None = None) -> str:
     pn = [l for l in L if rule and is_page_number_line(p, l, rule)]
     body = [l for l in L if l.get("block_type") == "text" and l not in pn]
     if not pn:
-        # 封面页（PDF 第 1 页，含刊头大图/主标题且无页码）：不再要求「无正文行」——
-        # 封面本身就带署名行与出版社行（text 块），旧条件会把封面误降级为 back-matter。
         if p.get("page") == 1 and ("doc_title" in bts or "image" in bts):
             return "cover"
         return "cover" if "image" in bts and not body else "back-matter"
     return "body"
+
+
+def _page_class(p: dict, rule: dict | None = None) -> str:
+    """单页渲染语义分类：正文由成段正文行正面认定，页码行仅作辅助证据。
+
+    页码行可能被 MinerU 漏检（块存在但无 ch 行，或连块都没有）；旧口径以「有页码行」
+    为正文必要条件，会把整页正文降级为 back-matter 小字、无缩进、无对齐。
+    """
+    bts = {b["type"] for b in p["blocks"]}
+    if "code" in bts:
+        return "metadata"
+    if "index" in bts:
+        return "toc"
+    L = [l for l in p["lines"] if l.get("channel") == "ch" and l.get("text")]
+    pn = [l for l in L if rule and is_page_number_line(p, l, rule)]
+    body = [l for l in L if l.get("block_type") == "text" and l not in pn]
+    # 扫描信息页可能未被归为 code 块，按内容识别
+    if any(k in l["text"] for l in L for k in _META_TEXT_KEYS):
+        return "metadata"
+    # 册末扫描清单页（封面页/书名页/版权页/目录页）不是正文
+    if not pn and sum(any(t in l["text"] for t in _BM_LIST_TAGS) for l in L) >= 2:
+        return "back-matter"
+    # 正面正文证据：成段中文行 >=5 且中位行宽超半版心
+    prose = [l for l in body if len(l["text"].strip()) >= 12
+             and re.search(r"[\u4e00-\u9fff]", l["text"])]
+    if len(prose) >= 5 and st.median(l["bbox"][2] - l["bbox"][0] for l in prose) > 0.55 * p["width"]:
+        return "body"
+    if pn:
+        return "body"
+    if p.get("page") == 1 and ("doc_title" in bts or "image" in bts):
+        return "cover"
+    return "cover" if "image" in bts and not body else "back-matter"
 
 
 def _block_buckets(p: dict) -> dict[tuple, list[dict]]:
@@ -650,7 +688,7 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
     # ---------- 2. 正文档位：由页级字格宽无先验聚成两档 ----------
     profiles = []
     for p in pages:
-        if _page_class(p, geo) != "body":
+        if _calibration_class(p, geo) != "body":
             continue
         L = [l for l in p["lines"] if l["channel"] == "ch"]
         B = [l for l in L if l["block_type"] == "text" and l["text"]
@@ -723,7 +761,7 @@ def inverse_calibrate(pages: list[dict], scan_loader=None) -> dict:
 
     for p in pages:
         Wp, Hp = p["width"], p["height"]
-        cls = _page_class(p, geo)
+        cls = _calibration_class(p, geo)
         L = [l for l in p["lines"] if l["channel"] == "ch" and l["text"]]
         PN = [l for l in L if is_page_number_line(p, l, geo)]
         for pn in PN:

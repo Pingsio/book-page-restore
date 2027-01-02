@@ -1133,6 +1133,10 @@ def render_page(p: dict, rule: dict, inferred_pageno: str | None) -> tuple[str, 
         pageno_label = label
         pageno_lines += len(pn_seen)
         pageno_chars += sum(len(l["text"]) for l in pn_seen)
+    elif inferred_pageno and cls in {"body", "toc"}:
+        # 页码行被 OCR 整行漏检时，按页序标定补推算页码并显式标记（data-inferred=1），
+        # 不伪造 OCR 文本；同时让 .pageno 具备实际矩形，纳入压页码 DOM 实测。
+        pageno_label, pageno_inferred = inferred_pageno, True
 
     body_L = [l for l in ch_lines if l["block_type"] == "text" and id(l) not in pn_ids]
     base_x = st.median(sorted(l["bbox"][0] for l in body_L)[:max(3, len(body_L) // 2)]) if body_L else 0.0
